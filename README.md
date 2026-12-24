@@ -43,7 +43,7 @@ cp hosts.example ~/.config/mac-comeback/hosts    # put your own Macs in it
 ./comeback.sh set air-one                        # once for every Mac; macOS asks for its password
 ```
 
-`KEEP="python train.py" ./install.sh` makes the guards never restart a Mac while `python` runs with `train.py` in its arguments. `MINUTES=20` changes the limit. The other limits are at the top of `src/hang-guard.c`.
+Two more lines in that file change what the guards do. `minutes 20` sets another limit than 10 minutes. `keep python train.py` makes them never restart a Mac while `python` runs there with `train.py` in its arguments. Run `./install.sh` again after a change. The other limits are at the top of `src/hang-guard.c`.
 
 Until `set` has worked for a Mac, its guard only writes down that it would have restarted it, because it would stay locked. It also restarts a Mac at most once in 12 hours.
 

@@ -1,16 +1,15 @@
 #!/bin/bash
-# Builds everything here and puts it on the Macs of ~/.config/mac-comeback/hosts. Repeat it after every change.
+# Builds everything here and puts it on the Macs of ~/.config/mac-comeback/hosts, with the settings in that file
+# (see hosts.example). Repeat it after every change.
 #
 #   install.sh [mac...]             all Macs, or only these, and the job on this Mac that looks after them
 #   install.sh remove [mac...]      take it off again
-#
-#   MINUTES=10                      hung minutes in a row before a restart
-#   KEEP="python train.py"          never restart a Mac while `python` runs with `train.py` in its arguments
 set -eu
 cd "$(dirname "$0")"
 config=$HOME/.config/mac-comeback/hosts agent=$HOME/Library/LaunchAgents/mac-comeback.look.plist
 all=$(sed 's/#.*//' "$config" | awk 'NF == 1 { print $1 }')
-KEEP=${KEEP:-} remove=""
+setting() { sed 's/#.*//' "$config" | awk -v name="$1" '$1 == name { $1 = ""; print substr($0, 2); exit }'; }
+minutes=$(setting minutes) keep=$(setting keep) remove=""
 [ "${1:-}" != remove ] || { remove=yes; shift; }
 
 on_the_mac() { # mac argument...: these files in a folder of their own there, and on-the-mac.sh as root
@@ -27,8 +26,7 @@ for mac in ${*:-$all}; do
   if [ -n "$remove" ]; then
     on_the_mac "$mac" remove || echo "  not removed" >&2
   else
-    program=${KEEP%% *} text=${KEEP#* }
-    on_the_mac "$mac" "$mac" "${MINUTES:-10}" ${KEEP:+"$program" "$text"} || echo "  not installed" >&2
+    on_the_mac "$mac" "$mac" "${minutes:-10}" ${keep:+"${keep%% *}" "${keep#* }"} || echo "  not installed" >&2
   fi
 done
 

@@ -8,3 +8,9 @@ air-three
 
 # A computer that shares a network cable with one of them, if there is any. It helps when a locked Mac has no Wi-Fi.
 # cable linux-box
+
+# Hung minutes in a row before a restart; 10 without this line.
+# minutes 20
+
+# Never restart a Mac while `python` runs there with `train.py` in its arguments.
+# keep python train.py
