@@ -1,0 +1,27 @@
+// The guard's decisions, on every edge, and its view of the real process list.
+#define main guard_main
+#include "../src/hang-guard.c"
+#undef main
+static int bad;
+static void is(const char *what, int ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad |= !ok; }
+#define H(b, q) hung((struct window){b, q, 60, 41})
+#define SWAPPED(gb) hung((struct window){98, 8, 60, gb})
+#define STAY(c, r, h, want) (want == NULL ? reason_to_stay(c, r, h) == NULL : reason_to_stay(c, r, h) && strstr(reason_to_stay(c, r, h), want))
+int main(void) {
+  is("hangs when nothing starts", H(100, 0)); is("hangs at the limits", H(95, 29));
+  is("one quick start does not clear it", H(100, 1)); is("not when half are quick", !H(100, 30)); is("not when it has room", !H(94, 0));
+  is("not under full load", !H(100, 58)); is("not idle", !H(3, 59));
+  is("restarts when all allows it", STAY(0, 1, 1e9, NULL)); is("and 12 hours after the last", STAY(0, 1, 12.0, NULL));
+  is("stays for a program that must finish", STAY(1, 1, 1e9, "a program")); is("stays when it cannot tell", STAY(-1, 1, 1e9, "unknown"));
+  is("stays when it would be locked", STAY(0, 0, 1e9, "FileVault")); is("stays within 12 hours", STAY(0, 1, 11.9, "12 hours"));
+  is("Wi-Fi counts as online", reaches_out("en0", 0xc0a80137)); is("so does a cable", reaches_out("en4", 0x0a4d002d));
+  is("an address it gave itself does not", !reaches_out("en0", 0xa9fe0102)); is("nor does Tailscale", !reaches_out("utun4", 0x6479282a)); is("nor does lo0", !reaches_out("lo0", 0x7f000001));
+  is("this Mac is online", online()); { char at[80] = ""; for (int m = 0; m <= 27; m++) if (rejoin_now(m)) sprintf(at + strlen(at), "%d ", m); is("rejoins after 1, 2, 4, 8 and 16 min", strcmp(at, "1 2 4 8 16 ") == 0); }
+  is("hangs from 20 GB of swap", SWAPPED(20)); is("not below it", !SWAPPED(19)); is("not without swap", !SWAPPED(0)); is("99% busy, 42 quick starts and no swap is not hung", !hung((struct window){99, 42, 60, 0}));
+  is("52 quick starts are not slow", !slow((struct window){61, 52, 60, 0})); is("40 are", slow((struct window){100, 40, 60, 0}));  is("both measured hangs are one", hung((struct window){100, 18, 60, 41}) && hung((struct window){97, 8, 60, 23}));
+  pid_t child; char *const sleeper[] = {"/bin/sleep", "20.0815", NULL};
+  posix_spawn(&child, sleeper[0], NULL, NULL, sleeper, environ); sleep(1);
+  is("sees a program by its name and arguments", keeps("sleep", "20.0815") == 1); is("not with other arguments", keeps("sleep", "20.0816") == 0);
+  is("nor under another name", keeps("slee", "20.0815") == 0); kill(child, SIGTERM);
+  return bad;
+}

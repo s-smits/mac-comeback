@@ -1,0 +1,10 @@
+# Copy this to ~/.config/mac-comeback/hosts on the Mac that stays on.
+#
+# One Mac per line, by the name `ssh <name>` reaches it under. That name must also be its Bonjour name, so that
+# <name>.local works. The first Mac that is up and near enough is the one that helps the others over the radio.
+air-one
+air-two
+air-three
+
+# A computer that shares a network cable with one of them, if there is any. It helps when a locked Mac has no Wi-Fi.
+# cable linux-box

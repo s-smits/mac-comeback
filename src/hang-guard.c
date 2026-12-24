@@ -1,0 +1,258 @@
+// Restarts a Mac that has hung for some minutes, and brings its Wi-Fi back when nobody is logged in.
+//
+//   hang-guard <minutes> [program text]   guard; restart after that many hung minutes in a row, but never
+//                                         while `program` runs with `text` in its arguments
+//   hang-guard sample                     print one measurement of ten seconds and stop
+//
+// Every second it starts /usr/bin/true. A minute is hung when the processor is at least BUSY % in use, at
+// least SWAP GB is swapped out, and fewer than half of its seconds brought a start within QUICK ms. One
+// better minute starts the count again. All three are needed. Measured on Airs with 8 and 16 GB: truly hung,
+// 96 to 100% busy with 0 to 18 quick starts a minute; at load 260 without swap, 99% busy with 40 of them and
+// still usable. The Mac's own SSH says too little: it still greeted within 10 s in 11 of 13 hung minutes.
+//
+// It is one program that stays in memory and starts nothing to decide: under that load a script run by
+// launchd every minute did not finish one look in 7 minutes.
+//
+// It only logs when the Mac would stay locked at FileVault (no file `returns`, which comeback.sh writes once
+// a stored password works) and within APART_HOURS of its previous restart.
+//
+// While nobody is logged in and the Mac has had no address for a minute, it ends Bluetooth for 12 seconds, and
+// again after 2, 4, 8 minutes and so on; launchd starts Bluetooth again. README.md says why.
+//
+// At every start it switches off sleep with the lid closed, which macOS 27 forgets at a restart.
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define LIB "/usr/local/libexec/mac-comeback/"
+#define STATE "/var/db/mac-comeback"
+enum { BUSY = 95, SWAP = 20, QUICK = 500, APART_HOURS = 12 };
+
+extern char **environ;
+static _Atomic unsigned quick; // starts within QUICK ms in this window
+
+static uint64_t now_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
+
+static void say(const char *format, ...) {
+  char line[400], stamp[32];
+  time_t t = time(NULL);
+  struct tm local;
+  strftime(stamp, sizeof stamp, "%F %T", localtime_r(&t, &local));
+  int n = snprintf(line, sizeof line, "%s ", stamp);
+  va_list rest;
+  va_start(rest, format);
+  n += vsnprintf(line + n, sizeof line - n - 1, format, rest);
+  va_end(rest);
+  line[n++] = '\n';
+  (void)!write(STDOUT_FILENO, line, n);
+}
+
+static int run(char *const argv[]) {
+  pid_t child;
+  int status;
+  if (posix_spawn(&child, argv[0], NULL, NULL, argv, environ) != 0) return -1;
+  return waitpid(child, &status, 0) == child ? status : -1;
+}
+
+// An ordinary thread, so that it waits as long as any other program does.
+static void *prober(void *unused) {
+  char *const argv[] = {"/usr/bin/true", NULL};
+  for (;;) {
+    uint64_t at = now_ms();
+    if (run(argv) == 0 && now_ms() - at < QUICK) atomic_fetch_add(&quick, 1);
+    sleep(1);
+  }
+  return unused;
+}
+
+// Close everything that is not the system's own. Without this, two of five shutdowns ended in a crash: at
+// 44 swap files macOS killed launchd, and the locked Mac then had no Wi-Fi to be unlocked over.
+static void close_programs(int signal) {
+  static pid_t pids[8192];
+  int n = proc_listallpids(pids, sizeof pids);
+  for (int i = 0; i < n; i++) {
+    struct proc_bsdinfo p;
+    if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &p, sizeof p) == sizeof p && p.pbi_uid >= 500) kill(pids[i], signal);
+  }
+}
+
+static void *restarter(void *unused) {
+  char *const argv[] = {"/sbin/shutdown", "-r", "now", NULL};
+  run(argv);
+  return unused;
+}
+
+static int reaches_out(const char *name, uint32_t address) { // a cable or Wi-Fi with an address it was given
+  return strncmp(name, "en", 2) == 0 && address >> 16 != 0xa9fe; // 169.254 a Mac gives itself
+}
+
+static int online(void) {
+  struct ifaddrs *all, *one;
+  int found = 0;
+  if (getifaddrs(&all) != 0) return 1;
+  for (one = all; one != NULL; one = one->ifa_next)
+    if (one->ifa_addr != NULL && one->ifa_addr->sa_family == AF_INET)
+      found |= reaches_out(one->ifa_name, ntohl(((struct sockaddr_in *)(void *)one->ifa_addr)->sin_addr.s_addr));
+  freeifaddrs(all);
+  return found;
+}
+
+static int nobody_logged_in(void) {
+  struct stat screen;
+  return stat("/dev/console", &screen) == 0 && screen.st_uid < 500;
+}
+
+static void *rejoiner(void *unused) {
+  char *const argv[] = {"/usr/bin/killall", "-q", "-9", "bluetoothd", NULL};
+  for (int i = 0; i < 12; i++) run(argv), sleep(1); // launchd starts it again each time
+  for (int i = 0; i < 20 && !online(); i++) sleep(1);
+  say(online() ? "back on the network" : "still no network");
+  return unused;
+}
+
+static int rejoin_now(int offline) { return offline > 0 && (offline & (offline - 1)) == 0; }
+
+static void go_first(void) { // this thread ahead of all ordinary work; it needs microseconds a second
+  mach_timebase_info_data_t base;
+  mach_timebase_info(&base);
+  uint32_t ms = (uint32_t)(1000000ull * base.denom / base.numer);
+  thread_time_constraint_policy_data_t policy = {1000 * ms, 2 * ms, 10 * ms, 1};
+  thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                    (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+}
+
+struct window { unsigned busy, quick, seconds, swap; };
+
+static unsigned swap_gb(void) {
+  struct xsw_usage swap;
+  size_t size = sizeof swap;
+  return sysctlbyname("vm.swapusage", &swap, &size, NULL, 0) == 0 ? (unsigned)(swap.xsu_used >> 30) : 0;
+}
+
+static struct window watch(int seconds) {
+  host_cpu_load_info_data_t a, b;
+  mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
+  host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&a, &n);
+  atomic_store(&quick, 0);
+  for (int i = 0; i < seconds; i++) sleep(1); // awake every second, so its pages stay in memory
+  n = HOST_CPU_LOAD_INFO_COUNT;
+  host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&b, &n);
+  uint64_t all = 0, idle = b.cpu_ticks[CPU_STATE_IDLE] - a.cpu_ticks[CPU_STATE_IDLE];
+  for (int i = 0; i < CPU_STATE_MAX; i++) all += b.cpu_ticks[i] - a.cpu_ticks[i];
+  return (struct window){all ? (unsigned)(100 - 100 * idle / all) : 0, atomic_load(&quick), (unsigned)seconds, swap_gb()};
+}
+
+static int slow(struct window w) { return w.quick * 4 < w.seconds * 3; }
+static int hung(struct window w) { return w.busy >= BUSY && w.swap >= SWAP && w.quick * 2 < w.seconds; }
+
+static const char *shown(struct window w) {
+  static char text[96];
+  snprintf(text, sizeof text, "busy %u%%, %u GB of swap, %u quick program starts in %u s", w.busy, w.swap, w.quick, w.seconds);
+  return text;
+}
+
+// 1 the program runs with that text in its arguments, 0 it does not, -1 one of them could not be read.
+static int keeps(const char *program, const char *text) {
+  static pid_t pids[8192];
+  static char args[1 << 20];
+  int n = proc_listallpids(pids, sizeof pids);
+  if (n <= 0) return -1;
+  for (int i = 0; i < n; i++) {
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(pids[i], path, sizeof path) <= 0) continue;
+    const char *name = strrchr(path, '/');
+    if (name == NULL || strcmp(name + 1, program) != 0) continue;
+    int mib[] = {CTL_KERN, KERN_PROCARGS2, pids[i]};
+    size_t size = sizeof args;
+    if (sysctl(mib, 3, args, &size, NULL, 0) != 0) {
+      if (kill(pids[i], 0) != 0 && errno == ESRCH) continue;
+      return -1;
+    }
+    if (memmem(args, size, text, strlen(text)) != NULL) return 1;
+  }
+  return 0;
+}
+
+static const char *reason_to_stay(int running, int returns, double hours_since_restart) {
+  if (running != 0) return running > 0 ? "a program that must finish runs" : "it is unknown whether a program that must finish runs";
+  if (!returns) return "FileVault would keep it locked";
+  if (hours_since_restart < APART_HOURS) return "it was restarted less than 12 hours ago";
+  return NULL;
+}
+
+int main(int argc, char **argv) {
+  pthread_t thread;
+  int limit = argc == 2 || argc == 4 ? atoi(argv[1]) : 0, sample = argc == 2 && strcmp(argv[1], "sample") == 0;
+  if (limit <= 0 && !sample) {
+    fprintf(stderr, "usage: hang-guard <minutes> [program text] | sample\n");
+    return 2;
+  }
+  if (pthread_create(&thread, NULL, prober, NULL) != 0) return 1;
+  go_first();
+  if (sample) {
+    struct window w = watch(10);
+    printf("%s: %s\n", shown(w), hung(w) ? "hung" : "not hung");
+    return 0;
+  }
+  mkdir(STATE, 0755);
+  char *const awake[] = {"/usr/bin/pmset", "-a", "disablesleep", "1", NULL};
+  if (run(awake) != 0) say("could not switch off sleep with the lid closed");
+  say("watching; restarts after %d hung minutes in a row", limit);
+  int minutes = 0, told = 0, offline = 0;
+  for (;;) {
+    struct window w = watch(60);
+    offline = online() ? 0 : offline + 1;
+    if (rejoin_now(offline) && nobody_logged_in()) {
+      say("no network for %d min: ends Bluetooth for 12 s", offline);
+      if (pthread_create(&thread, NULL, rejoiner, NULL) == 0) pthread_detach(thread);
+    }
+    if (!hung(w)) {
+      if (slow(w)) say("slow: %s", shown(w));
+      minutes = told = 0;
+      continue;
+    }
+    if (++minutes == 1) say("hangs: %s", shown(w));
+    if (minutes < limit || told) continue;
+    struct stat last;
+    double hours = stat(STATE "/restarted", &last) == 0 ? difftime(time(NULL), last.st_mtime) / 3600 : 1e9;
+    const char *stays = reason_to_stay(
+        argc == 4 ? keeps(argv[2], argv[3]) : 0, access(LIB "returns", F_OK) == 0, hours);
+    if (stays != NULL) {
+      say("HUNG for %d min (%s), NOT restarted: %s", minutes, shown(w), stays);
+      told = 1;
+      continue;
+    }
+    say("HUNG for %d min (%s): restarting", minutes, shown(w));
+    int mark = open(STATE "/restarted", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (mark >= 0) (void)!write(mark, "\n", 1), close(mark);
+    close_programs(SIGTERM);
+    sleep(5);
+    close_programs(SIGKILL);
+    sleep(2);
+    pthread_create(&thread, NULL, restarter, NULL);
+    // For when shutdown cannot even start; once it has, launchd stops this program as well.
+    for (int i = 0; i < 60; i++) sleep(1);
+    say("shutdown did not start in 1 min: the kernel restarts it now");
+    reboot(RB_AUTOBOOT); // still writes the disks out first
+    told = 1;
+  }
+}

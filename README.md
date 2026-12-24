@@ -1,0 +1,78 @@
+# mac-comeback
+
+Gets a hung or unreachable Mac back with nobody at its screen: it restarts itself, its FileVault disk is unlocked over SSH, its Wi-Fi returns, and if that fails you can still reach it from another Mac nearby, without a router.
+
+It is made for a few Macs at home or in an office that work without a screen, and one Mac that stays on and looks after them.
+
+| When | What happens | By |
+| --- | --- | --- |
+| A Mac hardly answers for 10 minutes | It closes the user’s programs and restarts | `hang-guard`, on that Mac |
+| It waits at the locked FileVault disk | It gets the account password over SSH and opens the disk | `comeback.sh`, on the Mac that stays on |
+| It is open, but has no network for 20 seconds | It offers its SSH from radio to radio, as AirDrop does | `near`, on every Mac |
+| It has no network for a minute | It ends Bluetooth for 12 seconds, which brought the Wi-Fi back each time | `hang-guard` |
+| Tailscale did not start without a login | It is started | `comeback.sh` |
+
+In a trial with a limit of 10 minutes, a MacBook Air was back on Tailscale 67 seconds after its guard restarted it. Nobody touched it.
+
+## What we found out
+
+**FileVault can be opened over SSH from macOS 26.** After a restart the Mac answers SSH on the local network with `This system is locked` and takes the account password. Keys do not work there, and offering them can use up the attempts. See `man apple_ssh_and_filevault`. macOS 15 and older cannot do it.
+
+**macOS 27 can lose 2.4 GHz after such an unlock.** One M1 MacBook Air (macOS 27.2.1, with a Bluetooth keyboard and mouse) heard no 2.4 GHz network at all after a remote unlock, while 5 GHz worked. It lasted until somebody logged in. Switching the Wi-Fi off and on did not help. Ending `bluetoothd` for 12 seconds did, in both trials: the network was back within 23 seconds. Bluetooth starts again by itself. At the login screen it keeps looking for the keyboard and mouse on the same band, which is the likely reason, but we did not prove that. An Air with macOS 26.7.5 had no such trouble.
+
+**SSH works from radio to radio.** macOS can link two Macs directly on 5 GHz (AWDL, the link under AirDrop), without a router and with nobody logged in. `near` carries SSH over it. All 20 pairs of five Airs, with macOS 15, 26 and 27, reached each other. While a Mac looks for another one its own Wi-Fi gets a little slower: 12 ms instead of 5 ms to the router, with no lost packets.
+
+**A full processor does not mean a hung Mac.** At load 260 without swap a Mac was 99% busy and still usable. Really hung Macs were busy, had more than 20 GB swapped out, and could hardly start a program. The guard needs all three, for every minute of the ten. A script run by launchd is no use here: it did not finish one look in 7 minutes. So the guard is one small program that stays in memory.
+
+**A shutdown out of memory can crash.** Two of five did, until the guard first closed the user’s programs.
+
+**macOS 27 forgets `pmset disablesleep 1` at a restart.** The guard sets it again each time, so the Mac stays awake with its lid closed.
+
+## Install
+
+You need, on the Mac that stays on, the Xcode Command Line Tools, and on every other Mac:
+
+- SSH with a key, under the same name as its Bonjour name. Log in once with `ssh -o HostName=air-one.local air-one`, so that its key is known under that name;
+- `sudo` without a password for that account;
+- macOS 26 or later for the unlock. The rest was tried on macOS 15, 26 and 27.
+
+```sh
+mkdir -p ~/.config/mac-comeback
+cp hosts.example ~/.config/mac-comeback/hosts    # put your own Macs in it
+./install.sh
+./comeback.sh set air-one                        # once for every Mac; macOS asks for its password
+```
+
+`KEEP="python train.py" ./install.sh` makes the guards never restart a Mac while `python` runs with `train.py` in its arguments. `MINUTES=20` changes the limit. The other limits are at the top of `src/hang-guard.c`.
+
+Until `set` has worked for a Mac, its guard only writes down that it would have restarted it, because it would stay locked. It also restarts a Mac at most once in 12 hours.
+
+Leave the lid of a MacBook open a little. Locked with its lid closed it falls asleep and does not answer.
+
+## Use
+
+```sh
+./comeback.sh in air-one            # a shell on a Mac without a network, over the radio of another one
+./comeback.sh in air-one uptime     # one command
+./comeback.sh forget air-one        # takes its password out again
+./install.sh remove                 # takes everything off every Mac
+```
+
+| Log | On |
+| --- | --- |
+| `~/.local/state/mac-comeback/comeback.log` | the Mac that stays on |
+| `/var/log/mac-comeback-guard.log`, `/var/log/mac-comeback-near.log` | every other Mac |
+
+`sudo /usr/local/libexec/mac-comeback/hang-guard sample` shows how a Mac is doing now.
+
+## Before you trust it
+
+- **The passwords** are in the login keychain of the Mac that stays on. Every program of that account can ask for them there. They are sent only to a Mac whose key is known, and never stand in an argument or a log.
+- **Unsaved work is lost** when a Mac is restarted.
+- **`near` offers SSH to Macs within radio range**, only while the Mac has no network. SSH still asks for the key or the password. The installer lets this one program through the firewall.
+- The radio link does not work while a Mac is still locked at FileVault. If it has no Wi-Fi at that point, only a cable helps (`cable` in the settings).
+- The Bluetooth step runs only while nobody is logged in.
+
+## Test
+
+`make test` runs the guard’s decisions on every edge, and `comeback.sh` with stand-ins for every other program. Neither touches a real Mac.
