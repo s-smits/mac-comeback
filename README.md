@@ -10,6 +10,7 @@ It is made for a few Macs at home or in an office that work without a screen, an
 | It waits at the locked FileVault disk | It gets the account password over SSH and opens the disk | `comeback.sh`, on the Mac that stays on |
 | It is open, but has no network for 20 seconds | It offers its SSH from radio to radio, as AirDrop does | `near`, on every Mac |
 | It has no network for a minute | It ends Bluetooth for 12 seconds, which brought the Wi-Fi back each time | `hang-guard` |
+| macOS 27 keeps its audio service busy because nobody is logged in | It slows that service down until somebody logs in | `hang-guard` |
 | Tailscale did not start without a login | It is started | `comeback.sh` |
 
 In a trial with a limit of 10 minutes, a MacBook Air was back on Tailscale 67 seconds after its guard restarted it. Nobody touched it.
@@ -27,6 +28,8 @@ In a trial with a limit of 10 minutes, a MacBook Air was back on Tailscale 67 se
 **A shutdown out of memory can crash.** Two of five did, until the guard first closed the user’s programs.
 
 **macOS 27 forgets `pmset disablesleep 1` at a restart.** The guard sets it again each time, so the Mac stays awake with its lid closed.
+
+**The audio service of macOS 27 goes round in circles while nobody is logged in.** `audiomxd` starts a helper that refuses with `No user logged in`, takes that for a crash, and tries again at once, more than 1,000 times a second. Together with `configd`, which has to answer each time, that took about half a processor core on an M1 MacBook Air (macOS 27.2.1), for as long as nobody logged in. Starting `audiomxd` again does not help. The guard lets it run for 10 ms of every second instead, so that nothing waits for it for good, and freely as soon as somebody logs in. An Air with macOS 26.7.5 did not do this. The guard leaves the service alone while it takes less than 10% of a core.
 
 ## Install
 
@@ -71,7 +74,7 @@ Leave the lid of a MacBook open a little. Locked with its lid closed it falls as
 - **Unsaved work is lost** when a Mac is restarted.
 - **`near` offers SSH to Macs within radio range**, only while the Mac has no network. SSH still asks for the key or the password. The installer lets this one program through the firewall.
 - The radio link does not work while a Mac is still locked at FileVault. If it has no Wi-Fi at that point, only a cable helps (`cable` in the settings).
-- The Bluetooth step runs only while nobody is logged in.
+- The Bluetooth step and the slower audio service are only for a Mac where nobody is logged in.
 
 ## Test
 

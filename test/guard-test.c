@@ -2,11 +2,18 @@
 #define main guard_main
 #include "../src/hang-guard.c"
 #undef main
+#include <math.h>
+#include <sys/resource.h>
 static int bad;
 static void is(const char *what, int ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad |= !ok; }
 #define H(b, q) hung((struct window){b, q, 60, 41})
 #define SWAPPED(gb) hung((struct window){98, 8, 60, gb})
 #define STAY(c, r, h, want) (want == NULL ? reason_to_stay(c, r, h) == NULL : reason_to_stay(c, r, h) && strstr(reason_to_stay(c, r, h), want))
+static int runs_on(pid_t pid) { // also on a busy Mac
+  double from = seconds_used(pid);
+  for (int i = 0; i < 100; i++) if (usleep(100000), seconds_used(pid) - from > 0.02) return 1;
+  return 0;
+}
 int main(void) {
   is("hangs when nothing starts", H(100, 0)); is("hangs at the limits", H(95, 29));
   is("one quick start does not clear it", H(100, 1)); is("not when half are quick", !H(100, 30)); is("not when it has room", !H(94, 0));
@@ -28,5 +35,18 @@ int main(void) {
   dprintf(f, "sleep 20.0815\n"); is("reads the program and its text from the file", must_finish(file) == 1);
   ftruncate(f, 0); lseek(f, 0, SEEK_SET); dprintf(f, "sleep 20.0816\n"); is("and sees that it does not run", must_finish(file) == 0);
   close(f); unlink(file); is("without the file nothing has to finish", must_finish(file) == 0); kill(child, SIGTERM);
+  // Held still like audiomxd, but on a program of our own that never rests.
+  char *const busy[] = {"/usr/bin/yes", NULL}; posix_spawn_file_actions_t quiet; posix_spawn_file_actions_init(&quiet);
+  posix_spawn_file_actions_addopen(&quiet, 1, "/dev/null", O_WRONLY, 0); posix_spawn(&child, busy[0], &quiet, NULL, busy, environ); usleep(300000);
+  is("finds a program by its path", find("/usr/bin/yes") > 0); is("finds none that does not run", find("/usr/bin/no-such") == 0);
+  double at;
+  is("10% of a core is a loop", loops(6, 60)); is("less is not", !loops(5.9, 60));
+  atomic_store(&slowed, child); int alone = nobody_logged_in(); hold("/usr/bin/yes");
+  is("holds it only while nobody is logged in", atomic_load(&slowed) == (alone ? child : 0));
+  kill(child, SIGSTOP); atomic_store(&slowed, child); usleep(100000); at = seconds_used(child); sleep(1); is("held, it uses nothing", seconds_used(child) - at < 0.01);
+  let_go(); is("let go, it runs on", runs_on(child) && atomic_load(&slowed) == 0);
+  atomic_store(&slowed, child); hold("/usr/bin/true"); is("leaves a number alone that became another program", atomic_load(&slowed) == 0); is("and that one keeps running", runs_on(child));
+  kill(child, SIGSTOP); usleep(100000); at = seconds_used(child); kill(child, SIGKILL); struct rusage bill; int end; wait4(child, &end, 0, &bill);
+  is("measures processor time as the kernel does", fabs(at - (bill.ru_utime.tv_sec + bill.ru_stime.tv_sec + (bill.ru_utime.tv_usec + bill.ru_stime.tv_usec) / 1e6)) < 0.01);
   return bad;
 }

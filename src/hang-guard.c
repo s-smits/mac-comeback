@@ -21,6 +21,10 @@
 // While nobody is logged in and the Mac has had no address for a minute, it ends Bluetooth for 12 seconds, and
 // again after 2, 4, 8 minutes and so on; launchd starts Bluetooth again. README.md says why.
 //
+// While nobody is logged in, it slows down an audiomxd that takes LOOP % of a processor core or more: macOS 27
+// then calls a helper without a pause that only works for a logged-in user. It may run 10 ms of every second, so
+// that nothing waits for it for good, and freely again within a second of a login.
+//
 // At every start it switches off sleep with the lid closed, which macOS 27 forgets at a restart.
 #include <arpa/inet.h>
 #include <errno.h>
@@ -47,7 +51,8 @@
 
 #define LIB "/usr/local/libexec/mac-comeback/"
 #define STATE "/var/db/mac-comeback"
-enum { BUSY = 95, SWAP = 20, QUICK = 500, APART_HOURS = 12 };
+#define AUDIO "/usr/libexec/audiomxd"
+enum { BUSY = 95, SWAP = 20, QUICK = 500, APART_HOURS = 12, LOOP = 10 };
 
 extern char **environ;
 static _Atomic unsigned quick; // starts within QUICK ms in this window
@@ -133,6 +138,58 @@ static void *rejoiner(void *unused) {
 
 static int rejoin_now(int offline) { return offline > 0 && (offline & (offline - 1)) == 0; }
 
+static _Atomic pid_t slowed; // the audiomxd that is held still, 0 for none
+
+static int is_at(pid_t pid, const char *path) {
+  char at[PROC_PIDPATHINFO_MAXSIZE];
+  return pid > 0 && proc_pidpath(pid, at, sizeof at) > 0 && strcmp(at, path) == 0;
+}
+
+static pid_t find(const char *path) {
+  static pid_t pids[8192];
+  int n = proc_listallpids(pids, sizeof pids);
+  for (int i = 0; i < n; i++)
+    if (is_at(pids[i], path)) return pids[i];
+  return 0;
+}
+
+static double seconds_used(pid_t pid) { // processor time since its start
+  struct proc_taskinfo t;
+  mach_timebase_info_data_t base;
+  mach_timebase_info(&base);
+  if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &t, sizeof t) != sizeof t) return 0;
+  return (double)(t.pti_total_user + t.pti_total_system) * base.numer / base.denom / 1e9;
+}
+
+static void let_go(void) {
+  pid_t pid = atomic_exchange(&slowed, 0);
+  if (pid > 0) kill(pid, SIGCONT);
+}
+
+static void let_go_and_stop(int signal) { // launchd ends this program: nothing may stay held
+  let_go();
+  _exit(128 + signal);
+}
+
+static void hold(const char *path) { // once a second
+  pid_t pid = atomic_load(&slowed);
+  if (pid == 0) return;
+  if (!is_at(pid, path)) { // it ended; its number may be another program's by now
+    atomic_store(&slowed, 0);
+    return;
+  }
+  kill(pid, SIGCONT);
+  if (!nobody_logged_in()) {
+    atomic_store(&slowed, 0);
+    say("somebody logged in: audiomxd runs freely");
+    return;
+  }
+  usleep(10000);
+  kill(pid, SIGSTOP);
+}
+
+static int loops(double used, int seconds) { return used * 100 >= LOOP * seconds; }
+
 static void go_first(void) { // this thread ahead of all ordinary work; it needs microseconds a second
   mach_timebase_info_data_t base;
   mach_timebase_info(&base);
@@ -155,7 +212,7 @@ static struct window watch(int seconds) {
   mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
   host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&a, &n);
   atomic_store(&quick, 0);
-  for (int i = 0; i < seconds; i++) sleep(1); // awake every second, so its pages stay in memory
+  for (int i = 0; i < seconds; i++) sleep(1), hold(AUDIO); // awake every second, so its pages stay in memory
   n = HOST_CPU_LOAD_INFO_COUNT;
   host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&b, &n);
   uint64_t all = 0, idle = b.cpu_ticks[CPU_STATE_IDLE] - a.cpu_ticks[CPU_STATE_IDLE];
@@ -228,10 +285,20 @@ int main(int argc, char **argv) {
   mkdir(STATE, 0755);
   char *const awake[] = {"/usr/bin/pmset", "-a", "disablesleep", "1", NULL};
   if (run(awake) != 0) say("could not switch off sleep with the lid closed");
+  signal(SIGTERM, let_go_and_stop);
+  pid_t audio = find(AUDIO);
+  if (audio > 0) kill(audio, SIGCONT); // held by a guard that could not let go
   say("watching; restarts after %d hung minutes in a row", limit);
   int minutes = 0, told = 0, offline = 0;
   for (;;) {
+    audio = find(AUDIO);
+    double used = seconds_used(audio);
     struct window w = watch(60);
+    used = seconds_used(audio) - used;
+    if (loops(used, 60) && nobody_logged_in() && is_at(audio, AUDIO)) {
+      say("audiomxd takes %.0f%% of a core with nobody logged in: slowed down", used * 100 / 60);
+      atomic_store(&slowed, audio);
+    }
     offline = online() ? 0 : offline + 1;
     if (rejoin_now(offline) && nobody_logged_in()) {
       say("no network for %d min: ends Bluetooth for 12 s", offline);
@@ -255,6 +322,7 @@ int main(int argc, char **argv) {
     say("HUNG for %d min (%s): restarting", minutes, shown(w));
     int mark = open(STATE "/restarted", O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (mark >= 0) (void)!write(mark, "\n", 1), close(mark);
+    let_go();
     close_programs(SIGTERM);
     sleep(5);
     close_programs(SIGKILL);
