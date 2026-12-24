@@ -30,7 +30,7 @@ EOF
 stub ssh <<'EOF'
 all="$*"; host=$(grep -oE '(^| )(air[0-9]|linux)( |$)' <<<"$all" | head -1 | tr -d ' ')
 case "$all" in *"near connect "*) host=$(grep -oE "near connect air[0-9]" <<<"$all" | grep -oE "air[0-9]") ;; esac
-[ "$1" = -G ] && { echo "user user-$2"; exit; }
+[ "$1" = -G ] && { printf 'user user-%s\nhostname 10.0.0.1\n' "$2"; [ "$2" = air4 ] || echo "hostkeyalias key-of-$2"; exit; }
 case "$all" in *"nc -z"*) # asked of another host: which address opens there?
   t=$(grep -oE 'air[0-9]\.local' <<<"$all" | head -1); s=$(cat "$S/state/${t%.local}" 2>/dev/null)
   case "$s $host" in "far-locked air"* | "cable-locked linux") echo "$t" ;; esac; exit ;;
@@ -67,6 +67,7 @@ tries=$(grep -c 'air4.*PubkeyAuthentication=no' "$S/calls"); look; look
 check "a refused password is tried once" "1 $tries" "$tries $(grep -c 'air4.*PubkeyAuthentication=no' "$S/calls")"
 check "then starts Tailscale" 1 "$(n 'air3: Tailscale was stopped and is started')"; check "and is back" 1 "$(n 'air3: is back')"
 check "news is told once" 1 "$(n 'air5: .*no password')"
+check "asks for the key that ssh knows" "1 1" "$(grep PubkeyAuthentication=no "$S/calls" | grep -c 'HostKeyAlias=key-of-air3 ') $(grep PubkeyAuthentication=no "$S/calls" | grep -c 'HostKeyAlias=10.0.0.1 ')"
 check "no other prompt gets the password" no "$([ -f "$S/leaks" ] && echo yes || echo no)"
 echo far-locked >"$S/state/air3"; look; check "unlocks through another Mac" 2 "$(n 'air3: had restarted')"
 look; echo cable-locked >"$S/state/air3"; look; check "unlocks over the cable" 3 "$(n 'air3: had restarted')"

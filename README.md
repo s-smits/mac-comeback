@@ -32,7 +32,7 @@ In a trial with a limit of 10 minutes, a MacBook Air was back on Tailscale 67 se
 
 You need, on the Mac that stays on, the Xcode Command Line Tools, and on every other Mac:
 
-- SSH with a key, under the same name as its Bonjour name. Log in once with `ssh -o HostName=air-one.local air-one`, so that its key is known under that name;
+- SSH with a key, by a name that is also its Bonjour name: `ssh air-one` for `air-one.local`. Log in that way once, so that its key is known;
 - `sudo` without a password for that account;
 - macOS 26 or later for the unlock. The rest was tried on macOS 15, 26 and 27.
 

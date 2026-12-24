@@ -17,9 +17,9 @@
 # older have no such door, so `set` refuses them. Leave the lid of a MacBook open a little: locked with a closed
 # lid it falls asleep, because the setting that keeps it awake is on the locked disk.
 #
-# The password goes only to a Mac whose key is in known_hosts as <mac>.local, whatever address it is reached at,
-# and never into an argument or a log. Any program of this account can ask the keychain for it. A refused
-# password is not tried again before the next `set`.
+# The password goes only to a Mac with the key that `ssh <mac>` knows, whatever address it is reached at, and
+# never into an argument or a log. Any program of this account can ask the keychain for it. A refused password
+# is not tried again before the next `set`.
 set -u
 self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 config=$HOME/.config/mac-comeback/hosts dir=$HOME/.local/state/mac-comeback item=mac-comeback
@@ -36,6 +36,7 @@ usual_ssh=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=5 -o Ser
 near_ssh=(-o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o ControlMaster=no -o ControlPath=none
   -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 user_of() { ssh -G "$1" | awk '/^user / { print $2; exit }'; }
+known_as() { ssh -G "$1" | awk '/^hostname / { name = $2 } /^hostkeyalias / { alias = $2 } END { print alias ? alias : name }'; }
 stored() { security find-generic-password -s $item -a "$1" >/dev/null 2>&1; }
 say() { echo "$(date '+%F %T') $*" >>"$log"; }
 # Each piece of news once, until the Mac is well again.
@@ -81,7 +82,7 @@ unlock() { # mac, then the way in
   stored "$host" || { tell "$host" "restarted and locked, and no password is stored: comeback.sh set $host"; return; }
   out=$(COMEBACK_UNLOCK="$host $user" SSH_ASKPASS=$self SSH_ASKPASS_REQUIRE=force ssh -o PubkeyAuthentication=no \
     -o PreferredAuthentications=keyboard-interactive,password -o NumberOfPasswordPrompts=1 \
-    "${near_ssh[@]}" -o "HostKeyAlias=$host.local" "$@" "$host" true 2>&1 </dev/null)
+    "${near_ssh[@]}" -o "HostKeyAlias=$(known_as "$host")" "$@" "$host" true 2>&1 </dev/null)
   case "$out" in
     *"successfully unlocked"*) tell "$host" "had restarted; its disk is unlocked" ;;
     *"Permission denied"*)
@@ -119,7 +120,7 @@ over_radio() { # mac command...: 255 when no other Mac reaches it
   shift
   for jump in ${up[@]+"${up[@]}"}; do
     [ "$jump" != "$host" ] || continue
-    ssh -o ConnectTimeout=40 "${near_ssh[@]}" -o BatchMode=yes -o "HostKeyAlias=$host.local" \
+    ssh -o ConnectTimeout=40 "${near_ssh[@]}" -o BatchMode=yes -o "HostKeyAlias=$(known_as "$host")" \
       -o "ProxyCommand=ssh -o BatchMode=yes -o ConnectTimeout=8 $jump $lib/near connect $host" "$host" "$@"
     code=$?
     [ $code = 255 ] || return $code
@@ -143,7 +144,7 @@ way_in() { # mac via: an address and the route to it, where port 22 opens now: f
 
 enter() { # mac address route: true once nothing is left to do there
   local host=$1 out
-  out=$(ssh -o BatchMode=yes "${near_ssh[@]}" -o "HostKeyAlias=$host.local" -o "$3" -o "HostName=$2" "$host" \
+  out=$(ssh -o BatchMode=yes "${near_ssh[@]}" -o "HostKeyAlias=$(known_as "$host")" -o "$3" -o "HostName=$2" "$host" \
     "echo mac-is-up; bash $lib/tailscale-up.sh" 2>&1 </dev/null)
   case "$out" in
     # A locked Mac does not always say so, but it takes no key and offers a password.
