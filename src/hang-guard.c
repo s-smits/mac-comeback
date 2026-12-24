@@ -1,8 +1,10 @@
 // Restarts a Mac that has hung for some minutes, and brings its Wi-Fi back when nobody is logged in.
 //
-//   hang-guard <minutes> [program text]   guard; restart after that many hung minutes in a row, but never
-//                                         while `program` runs with `text` in its arguments
-//   hang-guard sample                     print one measurement of ten seconds and stop
+//   hang-guard <minutes>   guard; restart after that many hung minutes in a row
+//   hang-guard sample      print one measurement of ten seconds and stop
+//
+// It never restarts the Mac while the program named in the file `keep` runs with the text after it in its
+// arguments. That text does not stand in the arguments here: `pgrep -f` would take the guard for the program.
 //
 // Every second it starts /usr/bin/true. A minute is hung when the processor is at least BUSY % in use, at
 // least SWAP GB is swapped out, and fewer than half of its seconds brought a start within QUICK ms. One
@@ -192,6 +194,16 @@ static int keeps(const char *program, const char *text) {
   return 0;
 }
 
+// The same for the program and text in this file. Without the file nothing has to finish.
+static int must_finish(const char *file) {
+  char program[256], text[1024];
+  FILE *in = fopen(file, "r");
+  if (in == NULL) return errno == ENOENT ? 0 : -1;
+  int words = fscanf(in, "%255s %1023[^\n]", program, text);
+  fclose(in);
+  return words == 2 ? keeps(program, text) : -1;
+}
+
 static const char *reason_to_stay(int running, int returns, double hours_since_restart) {
   if (running != 0) return running > 0 ? "a program that must finish runs" : "it is unknown whether a program that must finish runs";
   if (!returns) return "FileVault would keep it locked";
@@ -201,9 +213,9 @@ static const char *reason_to_stay(int running, int returns, double hours_since_r
 
 int main(int argc, char **argv) {
   pthread_t thread;
-  int limit = argc == 2 || argc == 4 ? atoi(argv[1]) : 0, sample = argc == 2 && strcmp(argv[1], "sample") == 0;
+  int limit = argc == 2 ? atoi(argv[1]) : 0, sample = argc == 2 && strcmp(argv[1], "sample") == 0;
   if (limit <= 0 && !sample) {
-    fprintf(stderr, "usage: hang-guard <minutes> [program text] | sample\n");
+    fprintf(stderr, "usage: hang-guard <minutes> | sample\n");
     return 2;
   }
   if (pthread_create(&thread, NULL, prober, NULL) != 0) return 1;
@@ -234,8 +246,7 @@ int main(int argc, char **argv) {
     if (minutes < limit || told) continue;
     struct stat last;
     double hours = stat(STATE "/restarted", &last) == 0 ? difftime(time(NULL), last.st_mtime) / 3600 : 1e9;
-    const char *stays = reason_to_stay(
-        argc == 4 ? keeps(argv[2], argv[3]) : 0, access(LIB "returns", F_OK) == 0, hours);
+    const char *stays = reason_to_stay(must_finish(LIB "keep"), access(LIB "returns", F_OK) == 0, hours);
     if (stays != NULL) {
       say("HUNG for %d min (%s), NOT restarted: %s", minutes, shown(w), stays);
       told = 1;

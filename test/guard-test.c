@@ -22,6 +22,11 @@ int main(void) {
   pid_t child; char *const sleeper[] = {"/bin/sleep", "20.0815", NULL};
   posix_spawn(&child, sleeper[0], NULL, NULL, sleeper, environ); sleep(1);
   is("sees a program by its name and arguments", keeps("sleep", "20.0815") == 1); is("not with other arguments", keeps("sleep", "20.0816") == 0);
-  is("nor under another name", keeps("slee", "20.0815") == 0); kill(child, SIGTERM);
+  is("nor under another name", keeps("slee", "20.0815") == 0);
+  char file[] = "/tmp/guard-test.XXXXXX"; int f = mkstemp(file);
+  is("cannot tell from an empty file", must_finish(file) == -1);
+  dprintf(f, "sleep 20.0815\n"); is("reads the program and its text from the file", must_finish(file) == 1);
+  ftruncate(f, 0); lseek(f, 0, SEEK_SET); dprintf(f, "sleep 20.0816\n"); is("and sees that it does not run", must_finish(file) == 0);
+  close(f); unlink(file); is("without the file nothing has to finish", must_finish(file) == 0); kill(child, SIGTERM);
   return bad;
 }

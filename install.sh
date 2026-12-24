@@ -26,7 +26,7 @@ for mac in ${*:-$all}; do
   if [ -n "$remove" ]; then
     on_the_mac "$mac" remove || echo "  not removed" >&2
   else
-    on_the_mac "$mac" "$mac" "${minutes:-10}" ${keep:+"${keep%% *}" "${keep#* }"} || echo "  not installed" >&2
+    on_the_mac "$mac" "$mac" "${minutes:-10}" "$keep" || echo "  not installed" >&2
   fi
 done
 
