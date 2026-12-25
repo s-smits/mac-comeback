@@ -151,6 +151,10 @@ enter() { # mac address route: true once nothing is left to do there
     *"system is locked"* | *"Permission denied ("*password*")"*) unlock "$host" -o "$3" -o "HostName=$2" ;;
     *tailscale-is-up*) say "$host: Tailscale was stopped and is started"; return 0 ;;
     *mac-is-up*) tell "$host" "answers on the local network only"; return 0 ;;
+    *"request failed on channel"*)
+      tell "$host" "lets SSH in but starts no program, so it is probably full: its guard restarts it, else hold its power button"
+      return 0
+      ;;
   esac
   return 1
 }

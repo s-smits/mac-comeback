@@ -45,6 +45,7 @@ esac
 case "$state" in
   up) printf 'mac-is-up\n192.168.1.9\n%s\n' "$(cat "$S/state/hang.$host" 2>/dev/null)" ;;
   dead) exit 255 ;;
+  full) echo "exec request failed on channel 0" >&2; exit 255 ;;
   radio) case "$all" in *"near connect "*) echo tailscale-is-up; exit 0 ;; esac; exit 255 ;;
   no-tail) [ -n "$near" ] || exit 255; echo up >"$S/state/$host"; printf 'mac-is-up\ntailscale-is-up\n' ;;
   locked)
@@ -73,6 +74,8 @@ echo far-locked >"$S/state/air3"; look; check "unlocks through another Mac" 2 "$
 look; echo cable-locked >"$S/state/air3"; look; check "unlocks over the cable" 3 "$(n 'air3: had restarted')"
 echo dead >"$S/state/air5"; look; check "a fresh miss is quiet" 0 "$(n 'air5: answers neither')"
 touch -t "$(date -v-20M +%Y%m%d%H%M)" "$D/air5.missed"; look; look; check "a long miss is told once" 1 "$(n 'air5: answers neither')"
+echo full >"$S/state/air3"; look; look; check "tells once of a Mac that starts no program" 1 "$(n 'air3: lets SSH in but starts no program')"
+echo up >"$S/state/air3"; look; check "and is back from that" back "$([ -f "$D/air3.told" ] && echo told || echo back)"
 echo "2026 HUNG for 60 min: restarting" >"$S/state/hang.air2"; look; look; check "a hang is passed on once" 1 "$(n 'air2: 2026 HUNG')"
 echo up >"$S/state/air4"; look; check "a refused Mac loses its permission" 1 "$(grep -c 'air4.*rm -f /usr/local/libexec/mac-comeback/returns' "$S/calls")"
 mv "$S/calls" "$S/calls.before"; echo radio >"$S/state/air3"; look; look

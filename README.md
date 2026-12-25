@@ -7,6 +7,7 @@ It is made for a few Macs at home or in an office that work without a screen, an
 | When | What happens | By |
 | --- | --- | --- |
 | A Mac hardly answers for 10 minutes | It closes the user’s programs and restarts | `hang-guard`, on that Mac |
+| It is full: a user has 95% of the programs macOS allows, for 10 minutes | The same | `hang-guard`, on that Mac |
 | It waits at the locked FileVault disk | It gets the account password over SSH and opens the disk | `comeback.sh`, on the Mac that stays on |
 | It is open, but has no network for 20 seconds | It offers its SSH from radio to radio, as AirDrop does | `near`, on every Mac |
 | It has no network for a minute | It ends Bluetooth for 12 seconds, which brought the Wi-Fi back each time | `hang-guard` |
@@ -24,6 +25,8 @@ In a trial with a limit of 10 minutes, a MacBook Air was back on Tailscale 67 se
 **SSH works from radio to radio.** macOS can link two Macs directly on 5 GHz (AWDL, the link under AirDrop), without a router and with nobody logged in. `near` carries SSH over it. All 20 pairs of five Airs, with macOS 15, 26 and 27, reached each other. While a Mac looks for another one its own Wi-Fi gets a little slower: 12 ms instead of 5 ms to the router, with no lost packets.
 
 **A full processor does not mean a hung Mac.** At load 260 without swap a Mac was 99% busy and still usable. Really hung Macs were busy, had more than 20 GB swapped out, and could hardly start a program. The guard needs all three, for every minute of the ten. A script run by launchd is no use here: it did not finish one look in 7 minutes. So the guard is one small program that stays in memory.
+
+**A Mac can be full while it is idle.** macOS allows one user a fixed number of programs: 1,333 on an Air with 8 GB. A test that kept starting `caffeinate` most likely used them all up on two of them. They still took an SSH login, but every command, `sudo` included, ended in `exec request failed on channel 0`, for more than a day. The guard did not see it: it runs as root, for which that limit does not hold, and the processor was not busy. So it now counts the programs of each user, and its log names the program there is most of.
 
 **A shutdown out of memory can crash.** Two of five did, until the guard first closed the user’s programs.
 
@@ -48,7 +51,7 @@ cp hosts.example ~/.config/mac-comeback/hosts    # put your own Macs in it
 
 Two more lines in that file change what the guards do. `minutes 20` sets another limit than 10 minutes. `keep python train.py` makes them never restart a Mac while `python` runs there with `train.py` in its arguments. Run `./install.sh` again after a change. The other limits are at the top of `src/hang-guard.c`.
 
-Until `set` has worked for a Mac, its guard only writes down that it would have restarted it, because it would stay locked. It also restarts a Mac at most once in 12 hours.
+Until `set` has worked for a Mac, its guard only writes down that it would have restarted it, because it would stay locked. It also restarts a Mac at most once in 12 hours. It looks at these reasons again every minute, so a Mac that still hangs is restarted once they have gone.
 
 Leave the lid of a MacBook open a little. Locked with its lid closed it falls asleep and does not answer.
 

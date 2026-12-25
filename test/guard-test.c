@@ -26,6 +26,16 @@ int main(void) {
   is("this Mac is online", online()); { char at[80] = ""; for (int m = 0; m <= 27; m++) if (rejoin_now(m)) sprintf(at + strlen(at), "%d ", m); is("rejoins after 1, 2, 4, 8 and 16 min", strcmp(at, "1 2 4 8 16 ") == 0); }
   is("hangs from 20 GB of swap", SWAPPED(20)); is("not below it", !SWAPPED(19)); is("not without swap", !SWAPPED(0)); is("99% busy, 42 quick starts and no swap is not hung", !hung((struct window){99, 42, 60, 0}));
   is("52 quick starts are not slow", !slow((struct window){61, 52, 60, 0})); is("40 are", slow((struct window){100, 40, 60, 0}));  is("both measured hangs are one", hung((struct window){100, 18, 60, 41}) && hung((struct window){97, 8, 60, 23}));
+  is("full from 95% of the limit", full((struct crowd){95, 0, 0, ""})); is("not below it", !full((struct crowd){94, 0, 0, ""}));
+  is("this Mac is not full", !full(crowd())); is("a limit it cannot read is never full", share_of("kern.no-such", 5000) == 0);
+  { // 200 programs of one kind, half of them ended and not collected: both kinds count
+    unsigned before = crowd().programs; pid_t many[200]; char *const nap[] = {"/bin/sleep", "20.0817", NULL};
+    for (int i = 0; i < 200; i++) if ((many[i] = fork()) == 0) { if (i % 2) _exit(0); execv(nap[0], nap); _exit(1); }
+    sleep(1); struct crowd c = crowd();
+    is("counts running and ended programs of one user", getuid() < 500 || c.programs + 40 >= before + 200);
+    is("names the program there is most of", c.alike >= 100 && strcmp(c.name, "") != 0); printf("     %s\n", shown((struct window){0}, c));
+    for (int i = 0; i < 200; i++) kill(many[i], SIGKILL), waitpid(many[i], NULL, 0);
+  }
   pid_t child; char *const sleeper[] = {"/bin/sleep", "20.0815", NULL};
   posix_spawn(&child, sleeper[0], NULL, NULL, sleeper, environ); sleep(1);
   is("sees a program by its name and arguments", keeps("sleep", "20.0815") == 1); is("not with other arguments", keeps("sleep", "20.0816") == 0);

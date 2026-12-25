@@ -6,17 +6,25 @@
 // It never restarts the Mac while the program named in the file `keep` runs with the text after it in its
 // arguments. That text does not stand in the arguments here: `pgrep -f` would take the guard for the program.
 //
-// Every second it starts /usr/bin/true. A minute is hung when the processor is at least BUSY % in use, at
+// A minute is hung in one of two ways: the Mac is overloaded, or it is full.
+//
+// Overloaded: every second it starts /usr/bin/true. A minute counts when the processor is at least BUSY % in use, at
 // least SWAP GB is swapped out, and fewer than half of its seconds brought a start within QUICK ms. One
-// better minute starts the count again. All three are needed. Measured on Airs with 8 and 16 GB: truly hung,
+// better minute starts the count again. For this way all three are needed. Measured on Airs with 8 and 16 GB: truly hung,
 // 96 to 100% busy with 0 to 18 quick starts a minute; at load 260 without swap, 99% busy with 40 of them and
 // still usable. The Mac's own SSH says too little: it still greeted within 10 s in 11 of 13 hung minutes.
+//
+// Full: a user has FULL % or more of the programs macOS allows one user, or all users together of what it
+// allows in all. Then nothing starts any more for that user, SSH commands and sudo included, on a Mac that may be
+// idle otherwise. Two Airs with 8 GB stood like that for more than a day. This guard runs as root, for which
+// the limit of one user does not hold, so its own starts stay quick and it has to count instead.
 //
 // It is one program that stays in memory and starts nothing to decide: under that load a script run by
 // launchd every minute did not finish one look in 7 minutes.
 //
 // It only logs when the Mac would stay locked at FileVault (no file `returns`, which comeback.sh writes once
-// a stored password works) and within APART_HOURS of its previous restart.
+// a stored password works) and within APART_HOURS of its previous restart. It asks again every minute, so a
+// Mac that still hangs once that reason has gone is restarted then.
 //
 // While nobody is logged in and the Mac has had no address for a minute, it ends Bluetooth for 12 seconds, and
 // again after 2, 4, 8 minutes and so on; launchd starts Bluetooth again. README.md says why.
@@ -52,7 +60,7 @@
 #define LIB "/usr/local/libexec/mac-comeback/"
 #define STATE "/var/db/mac-comeback"
 #define AUDIO "/usr/libexec/audiomxd"
-enum { BUSY = 95, SWAP = 20, QUICK = 500, APART_HOURS = 12, LOOP = 10 };
+enum { BUSY = 95, SWAP = 20, QUICK = 500, FULL = 95, APART_HOURS = 12, LOOP = 10 };
 
 extern char **environ;
 static _Atomic unsigned quick; // starts within QUICK ms in this window
@@ -220,12 +228,49 @@ static struct window watch(int seconds) {
   return (struct window){all ? (unsigned)(100 - 100 * idle / all) : 0, atomic_load(&quick), (unsigned)seconds, swap_gb()};
 }
 
+// The % taken of the limit that is nearest, the programs of the user with the most, and the most of one kind.
+struct crowd { unsigned share, programs, alike; char name[MAXCOMLEN + 1]; };
+
+static unsigned share_of(const char *limit, unsigned programs) {
+  int most = 0;
+  size_t size = sizeof most;
+  return sysctlbyname(limit, &most, &size, NULL, 0) == 0 && most > 0 ? programs * 100 / (unsigned)most : 0;
+}
+
+static int by_user_and_name(const void *a, const void *b) {
+  const struct proc_bsdinfo *p = a, *q = b;
+  if (p->pbi_ruid != q->pbi_ruid) return p->pbi_ruid < q->pbi_ruid ? -1 : 1;
+  return strncmp(p->pbi_comm, q->pbi_comm, MAXCOMLEN);
+}
+
+static struct crowd crowd(void) {
+  static pid_t pids[1 << 15];
+  static struct proc_bsdinfo of[1 << 15];
+  int n = proc_listallpids(pids, sizeof pids), users = 0;
+  for (int i = 0; i < n; i++) // the 1 asks for ended programs too: until their parent collects them they count
+    if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 1, &of[users], sizeof *of) == sizeof *of && of[users].pbi_ruid >= 500) users++;
+  qsort(of, users, sizeof *of, by_user_and_name);
+  struct crowd c = {n > 0 ? share_of("kern.maxproc", n) : 0, 0, 0, ""};
+  for (int i = 0, user = 0, same = 0; i < users; i++) {
+    if (of[i].pbi_ruid != of[user].pbi_ruid) user = i;
+    if (by_user_and_name(&of[i], &of[same]) != 0) same = i;
+    unsigned programs = i - user + 1, alike = i - same + 1;
+    if (programs > c.programs) c.programs = programs;
+    if (alike > c.alike) c.alike = alike, snprintf(c.name, sizeof c.name, "%.*s", MAXCOMLEN, of[i].pbi_comm);
+  }
+  unsigned share = share_of("kern.maxprocperuid", c.programs);
+  if (share > c.share) c.share = share;
+  return c;
+}
+
+static int full(struct crowd c) { return c.share >= FULL; }
 static int slow(struct window w) { return w.quick * 4 < w.seconds * 3; }
 static int hung(struct window w) { return w.busy >= BUSY && w.swap >= SWAP && w.quick * 2 < w.seconds; }
 
-static const char *shown(struct window w) {
-  static char text[96];
-  snprintf(text, sizeof text, "busy %u%%, %u GB of swap, %u quick program starts in %u s", w.busy, w.swap, w.quick, w.seconds);
+static const char *shown(struct window w, struct crowd c) {
+  static char text[200];
+  snprintf(text, sizeof text, "busy %u%%, %u GB of swap, %u quick program starts in %u s, %u programs of one user, %u%% of a limit reached, most of them %s (%u)",
+           w.busy, w.swap, w.quick, w.seconds, c.programs, c.share, c.name, c.alike);
   return text;
 }
 
@@ -279,7 +324,8 @@ int main(int argc, char **argv) {
   go_first();
   if (sample) {
     struct window w = watch(10);
-    printf("%s: %s\n", shown(w), hung(w) ? "hung" : "not hung");
+    struct crowd c = crowd();
+    printf("%s: %s\n", shown(w, c), hung(w) ? "hung" : full(c) ? "full" : "not hung");
     return 0;
   }
   mkdir(STATE, 0755);
@@ -289,11 +335,13 @@ int main(int argc, char **argv) {
   pid_t audio = find(AUDIO);
   if (audio > 0) kill(audio, SIGCONT); // held by a guard that could not let go
   say("watching; restarts after %d hung minutes in a row", limit);
-  int minutes = 0, told = 0, offline = 0;
+  int minutes = 0, offline = 0;
+  const char *told = NULL; // why it was not restarted, as last written down
   for (;;) {
     audio = find(AUDIO);
     double used = seconds_used(audio);
     struct window w = watch(60);
+    struct crowd c = crowd();
     used = seconds_used(audio) - used;
     if (loops(used, 60) && nobody_logged_in() && is_at(audio, AUDIO)) {
       say("audiomxd takes %.0f%% of a core with nobody logged in: slowed down", used * 100 / 60);
@@ -304,22 +352,23 @@ int main(int argc, char **argv) {
       say("no network for %d min: ends Bluetooth for 12 s", offline);
       if (pthread_create(&thread, NULL, rejoiner, NULL) == 0) pthread_detach(thread);
     }
-    if (!hung(w)) {
-      if (slow(w)) say("slow: %s", shown(w));
-      minutes = told = 0;
+    if (!hung(w) && !full(c)) {
+      if (slow(w)) say("slow: %s", shown(w, c));
+      minutes = 0;
+      told = NULL;
       continue;
     }
-    if (++minutes == 1) say("hangs: %s", shown(w));
-    if (minutes < limit || told) continue;
+    if (++minutes == 1) say("%s: %s", full(c) ? "is full" : "hangs", shown(w, c));
+    if (minutes < limit) continue;
     struct stat last;
     double hours = stat(STATE "/restarted", &last) == 0 ? difftime(time(NULL), last.st_mtime) / 3600 : 1e9;
     const char *stays = reason_to_stay(must_finish(LIB "keep"), access(LIB "returns", F_OK) == 0, hours);
     if (stays != NULL) {
-      say("HUNG for %d min (%s), NOT restarted: %s", minutes, shown(w), stays);
-      told = 1;
+      if (stays != told) say("HUNG for %d min (%s), NOT restarted: %s", minutes, shown(w, c), stays);
+      told = stays;
       continue;
     }
-    say("HUNG for %d min (%s): restarting", minutes, shown(w));
+    say("HUNG for %d min (%s): restarting", minutes, shown(w, c));
     int mark = open(STATE "/restarted", O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (mark >= 0) (void)!write(mark, "\n", 1), close(mark);
     let_go();
@@ -332,6 +381,5 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 60; i++) sleep(1);
     say("shutdown did not start in 1 min: the kernel restarts it now");
     reboot(RB_AUTOBOOT); // still writes the disks out first
-    told = 1;
   }
 }
