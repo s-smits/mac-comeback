@@ -14,10 +14,15 @@
 // 96 to 100% busy with 0 to 18 quick starts a minute; at load 260 without swap, 99% busy with 40 of them and
 // still usable. The Mac's own SSH says too little: it still greeted within 10 s in 11 of 13 hung minutes.
 //
-// Full: a user has FULL % or more of the programs macOS allows one user, or all users together of what it
-// allows in all. Then nothing starts any more for that user, SSH commands and sudo included, on a Mac that may be
-// idle otherwise. Two Airs with 8 GB stood like that for more than a day. This guard runs as root, for which
+// Full: FULL % or more is taken of the programs macOS allows one user, of the programs it allows in all, or of
+// the files it lets all programs open. Then nothing starts any more, SSH commands and sudo included, on a Mac that
+// may be idle otherwise. Two Airs with 8 GB stood like that for more than a day. This guard runs as root, for which
 // the limit of one user does not hold, so its own starts stay quick and it has to count instead.
+//
+// When one kind of program fills half of what a user may have, it closes that kind first and looks again a minute
+// later, CLOSINGS times at most. From the second time on it also closes what started them, or they come straight
+// back. That needs no restart, so it also helps a Mac that would stay locked. While the program in `keep` runs with
+// its text, nothing of that name is closed.
 //
 // It is one program that stays in memory and starts nothing to decide: under that load a script run by
 // launchd every minute did not finish one look in 7 minutes.
@@ -60,7 +65,7 @@
 #define LIB "/usr/local/libexec/mac-comeback/"
 #define STATE "/var/db/mac-comeback"
 #define AUDIO "/usr/libexec/audiomxd"
-enum { BUSY = 95, SWAP = 20, QUICK = 500, FULL = 95, APART_HOURS = 12, LOOP = 10 };
+enum { BUSY = 95, SWAP = 20, QUICK = 500, FULL = 95, CLOSINGS = 3, APART_HOURS = 12, LOOP = 10 };
 
 extern char **environ;
 static _Atomic unsigned quick; // starts within QUICK ms in this window
@@ -228,13 +233,18 @@ static struct window watch(int seconds) {
   return (struct window){all ? (unsigned)(100 - 100 * idle / all) : 0, atomic_load(&quick), (unsigned)seconds, swap_gb()};
 }
 
-// The % taken of the limit that is nearest, the programs of the user with the most, and the most of one kind.
-struct crowd { unsigned share, programs, alike; char name[MAXCOMLEN + 1]; };
+// The limit that is nearest and the % of it taken, the programs of the user with the most, and the most of one kind.
+struct crowd { unsigned share, programs, alike; char name[MAXCOMLEN + 1]; const char *of; };
 
-static unsigned share_of(const char *limit, unsigned programs) {
-  int most = 0;
-  size_t size = sizeof most;
-  return sysctlbyname(limit, &most, &size, NULL, 0) == 0 && most > 0 ? programs * 100 / (unsigned)most : 0;
+static unsigned number(const char *name) {
+  int value = 0;
+  size_t size = sizeof value;
+  return sysctlbyname(name, &value, &size, NULL, 0) == 0 && value > 0 ? (unsigned)value : 0;
+}
+
+static void compare(struct crowd *c, const char *of, unsigned taken, const char *limit) {
+  unsigned most = number(limit), share = most ? (unsigned)(taken * 100ull / most) : 0;
+  if (share > c->share) c->share = share, c->of = of;
 }
 
 static int by_user_and_name(const void *a, const void *b) {
@@ -250,7 +260,7 @@ static struct crowd crowd(void) {
   for (int i = 0; i < n; i++) // the 1 asks for ended programs too: until their parent collects them they count
     if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 1, &of[users], sizeof *of) == sizeof *of && of[users].pbi_ruid >= 500) users++;
   qsort(of, users, sizeof *of, by_user_and_name);
-  struct crowd c = {n > 0 ? share_of("kern.maxproc", n) : 0, 0, 0, ""};
+  struct crowd c = {0, 0, 0, "", "any limit"};
   for (int i = 0, user = 0, same = 0; i < users; i++) {
     if (of[i].pbi_ruid != of[user].pbi_ruid) user = i;
     if (by_user_and_name(&of[i], &of[same]) != 0) same = i;
@@ -258,19 +268,49 @@ static struct crowd crowd(void) {
     if (programs > c.programs) c.programs = programs;
     if (alike > c.alike) c.alike = alike, snprintf(c.name, sizeof c.name, "%.*s", MAXCOMLEN, of[i].pbi_comm);
   }
-  unsigned share = share_of("kern.maxprocperuid", c.programs);
-  if (share > c.share) c.share = share;
+  compare(&c, "the programs of one user", c.programs, "kern.maxprocperuid");
+  compare(&c, "all programs", n > 0 ? n : 0, "kern.maxproc");
+  compare(&c, "all open files", number("kern.num_files"), "kern.maxfiles");
   return c;
 }
 
 static int full(struct crowd c) { return c.share >= FULL; }
+static int one_kind(struct crowd c, unsigned most) { return most > 0 && c.alike * 2 >= most; }
+
+static int is_kept(const char *file, const char *name) {
+  char program[256] = "";
+  FILE *in = fopen(file, "r");
+  if (in == NULL) return errno != ENOENT; // unreadable: better not
+  int words = fscanf(in, "%255s", program);
+  fclose(in);
+  return words != 1 || strncmp(program, name, MAXCOMLEN) == 0;
+}
+
+static int of_a_user(pid_t pid, struct proc_bsdinfo *p) {
+  return pid > 1 && proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, p, sizeof *p) == sizeof *p && p->pbi_ruid >= 500;
+}
+
+// With `keep` given, what started them goes too, unless it is the program in that file.
+static unsigned close_kind(const char *name, const char *keep) {
+  static pid_t pids[1 << 15];
+  unsigned closed = 0;
+  int n = proc_listallpids(pids, sizeof pids);
+  for (int i = 0; i < n; i++) {
+    struct proc_bsdinfo p, parent;
+    if (!of_a_user(pids[i], &p) || strncmp(p.pbi_comm, name, MAXCOMLEN) != 0) continue;
+    if (keep != NULL && of_a_user(p.pbi_ppid, &parent) && !is_kept(keep, parent.pbi_comm)) kill(p.pbi_ppid, SIGKILL);
+    if (kill(pids[i], SIGKILL) == 0) closed++;
+  }
+  return closed;
+}
+
 static int slow(struct window w) { return w.quick * 4 < w.seconds * 3; }
 static int hung(struct window w) { return w.busy >= BUSY && w.swap >= SWAP && w.quick * 2 < w.seconds; }
 
 static const char *shown(struct window w, struct crowd c) {
   static char text[200];
-  snprintf(text, sizeof text, "busy %u%%, %u GB of swap, %u quick program starts in %u s, %u programs of one user, %u%% of a limit reached, most of them %s (%u)",
-           w.busy, w.swap, w.quick, w.seconds, c.programs, c.share, c.name, c.alike);
+  snprintf(text, sizeof text, "busy %u%%, %u GB of swap, %u quick program starts in %u s, %u%% of %s, one user has %u programs, most of them %s (%u)",
+           w.busy, w.swap, w.quick, w.seconds, c.share, c.of, c.programs, c.name, c.alike);
   return text;
 }
 
@@ -335,7 +375,7 @@ int main(int argc, char **argv) {
   pid_t audio = find(AUDIO);
   if (audio > 0) kill(audio, SIGCONT); // held by a guard that could not let go
   say("watching; restarts after %d hung minutes in a row", limit);
-  int minutes = 0, offline = 0;
+  int minutes = 0, offline = 0, closed = 0;
   const char *told = NULL; // why it was not restarted, as last written down
   for (;;) {
     audio = find(AUDIO);
@@ -354,15 +394,24 @@ int main(int argc, char **argv) {
     }
     if (!hung(w) && !full(c)) {
       if (slow(w)) say("slow: %s", shown(w, c));
-      minutes = 0;
+      if (closed) say("no longer full: %s", shown(w, c));
+      minutes = closed = 0;
       told = NULL;
       continue;
     }
     if (++minutes == 1) say("%s: %s", full(c) ? "is full" : "hangs", shown(w, c));
     if (minutes < limit) continue;
+    int running = must_finish(LIB "keep");
+    const char *keep = running != 0 ? LIB "keep" : "/var/empty/nothing"; // nothing has to finish: anything may go
+    if (full(c) && closed < CLOSINGS && one_kind(c, number("kern.maxprocperuid")) && !is_kept(keep, c.name)) {
+      say("full for %d min (%s): closed %u of %s%s", minutes, shown(w, c), close_kind(c.name, closed ? keep : NULL), c.name,
+          closed ? " and what started them" : "");
+      closed++;
+      continue;
+    }
     struct stat last;
     double hours = stat(STATE "/restarted", &last) == 0 ? difftime(time(NULL), last.st_mtime) / 3600 : 1e9;
-    const char *stays = reason_to_stay(must_finish(LIB "keep"), access(LIB "returns", F_OK) == 0, hours);
+    const char *stays = reason_to_stay(running, access(LIB "returns", F_OK) == 0, hours);
     if (stays != NULL) {
       if (stays != told) say("HUNG for %d min (%s), NOT restarted: %s", minutes, shown(w, c), stays);
       told = stays;

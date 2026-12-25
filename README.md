@@ -7,7 +7,7 @@ It is made for a few Macs at home or in an office that work without a screen, an
 | When | What happens | By |
 | --- | --- | --- |
 | A Mac hardly answers for 10 minutes | It closes the user’s programs and restarts | `hang-guard`, on that Mac |
-| It is full: a user has 95% of the programs macOS allows, for 10 minutes | The same | `hang-guard`, on that Mac |
+| It is full: 95% of the programs or open files macOS allows are taken, for 10 minutes | It closes the program there is far too much of; if that does not help, the same restart | `hang-guard`, on that Mac |
 | It waits at the locked FileVault disk | It gets the account password over SSH and opens the disk | `comeback.sh`, on the Mac that stays on |
 | It is open, but has no network for 20 seconds | It offers its SSH from radio to radio, as AirDrop does | `near`, on every Mac |
 | It has no network for a minute | It ends Bluetooth for 12 seconds, which brought the Wi-Fi back each time | `hang-guard` |
@@ -26,7 +26,7 @@ In a trial with a limit of 10 minutes, a MacBook Air was back on Tailscale 67 se
 
 **A full processor does not mean a hung Mac.** At load 260 without swap a Mac was 99% busy and still usable. Really hung Macs were busy, had more than 20 GB swapped out, and could hardly start a program. The guard needs all three, for every minute of the ten. A script run by launchd is no use here: it did not finish one look in 7 minutes. So the guard is one small program that stays in memory.
 
-**A Mac can be full while it is idle.** macOS allows one user a fixed number of programs: 1,333 on an Air with 8 GB. A test that kept starting `caffeinate` most likely used them all up on two of them. They still took an SSH login, but every command, `sudo` included, ended in `exec request failed on channel 0`, for more than a day. The guard did not see it: it runs as root, for which that limit does not hold, and the processor was not busy. So it now counts the programs of each user, and its log names the program there is most of.
+**A Mac can be full while it is idle.** macOS allows one user a fixed number of programs: 1,333 on an Air with 8 GB. A test that kept starting `caffeinate` most likely used them all up on two of them. They still took an SSH login, but every command, `sudo` included, ended in `exec request failed on channel 0`, for more than a day. The guard did not see it: it runs as root, for which that limit does not hold, and the processor was not busy. So it now counts the programs of each user, all programs and all open files against what macOS allows, and its log names the program there is most of. If that one kind takes half of what a user may have, the guard closes it first, three times at most, and if they come back also the program that starts them. That needs no restart, so it also works with the lid closed and on macOS 15.
 
 **A shutdown out of memory can crash.** Two of five did, until the guard first closed the user’s programs.
 

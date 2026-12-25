@@ -14,7 +14,9 @@ static int runs_on(pid_t pid) { // also on a busy Mac
   for (int i = 0; i < 100; i++) if (usleep(100000), seconds_used(pid) - from > 0.02) return 1;
   return 0;
 }
-int main(void) {
+int main(int argc, char **argv) {
+  if (argc == 2) for (;;) pause(); // a program of our own to close, see below
+  if (argc == 3) for (pid_t child;; waitpid(child, NULL, 0)) posix_spawn(&child, argv[1], NULL, NULL, (char *const[]){argv[1], "nap", NULL}, environ); // and one that brings it back
   is("hangs when nothing starts", H(100, 0)); is("hangs at the limits", H(95, 29));
   is("one quick start does not clear it", H(100, 1)); is("not when half are quick", !H(100, 30)); is("not when it has room", !H(94, 0));
   is("not under full load", !H(100, 58)); is("not idle", !H(3, 59));
@@ -26,8 +28,13 @@ int main(void) {
   is("this Mac is online", online()); { char at[80] = ""; for (int m = 0; m <= 27; m++) if (rejoin_now(m)) sprintf(at + strlen(at), "%d ", m); is("rejoins after 1, 2, 4, 8 and 16 min", strcmp(at, "1 2 4 8 16 ") == 0); }
   is("hangs from 20 GB of swap", SWAPPED(20)); is("not below it", !SWAPPED(19)); is("not without swap", !SWAPPED(0)); is("99% busy, 42 quick starts and no swap is not hung", !hung((struct window){99, 42, 60, 0}));
   is("52 quick starts are not slow", !slow((struct window){61, 52, 60, 0})); is("40 are", slow((struct window){100, 40, 60, 0}));  is("both measured hangs are one", hung((struct window){100, 18, 60, 41}) && hung((struct window){97, 8, 60, 23}));
-  is("full from 95% of the limit", full((struct crowd){95, 0, 0, ""})); is("not below it", !full((struct crowd){94, 0, 0, ""}));
-  is("this Mac is not full", !full(crowd())); is("a limit it cannot read is never full", share_of("kern.no-such", 5000) == 0);
+  is("full from 95% of the limit", full((struct crowd){95, 0, 0, "", ""})); is("not below it", !full((struct crowd){94, 0, 0, "", ""}));
+  is("this Mac is not full", !full(crowd())); struct crowd near = {40, 0, 0, "", "x"};
+  compare(&near, "y", 5000, "kern.no-such"); is("a limit it cannot read is never full", near.share == 40);
+  compare(&near, "y", 1, "kern.maxproc"); is("keeps the nearest limit", near.share == 40 && *near.of == 'x');
+  compare(&near, "y", number("kern.maxproc"), "kern.maxproc"); is("and takes a nearer one", near.share == 100 && *near.of == 'y');
+  { int held[200]; unsigned before = number("kern.num_files"); for (int i = 0; i < 200; i++) held[i] = open("/dev/null", O_RDONLY);
+    unsigned now = number("kern.num_files"); is("macOS counts open files", now + 100 >= before + 200); for (int i = 0; i < 200; i++) close(held[i]); }
   { // 200 programs of one kind, half of them ended and not collected: both kinds count
     unsigned before = crowd().programs; pid_t many[200]; char *const nap[] = {"/bin/sleep", "20.0817", NULL};
     for (int i = 0; i < 200; i++) if ((many[i] = fork()) == 0) { if (i % 2) _exit(0); execv(nap[0], nap); _exit(1); }
@@ -36,13 +43,30 @@ int main(void) {
     is("names the program there is most of", c.alike >= 100 && strcmp(c.name, "") != 0); printf("     %s\n", shown((struct window){0}, c));
     for (int i = 0; i < 200; i++) kill(many[i], SIGKILL), waitpid(many[i], NULL, 0);
   }
+  is("one kind from half of what a user may have", one_kind((struct crowd){96, 900, 667, "", ""}, 1333)); is("not below it", !one_kind((struct crowd){96, 900, 666, "", ""}, 1333));
+  is("nor when the limit is unknown", !one_kind((struct crowd){96, 900, 900, "", ""}, 0));
+  { // closes every program of one name and nothing else; the name is ours alone
+    char copy[300], other[300]; snprintf(copy, sizeof copy, "%s-nap", argv[0]); snprintf(other, sizeof other, "%s-stay", argv[0]);
+    char *const make[] = {"/bin/cp", argv[0], copy, NULL}, *const make2[] = {"/bin/cp", argv[0], other, NULL}, *const nap[] = {copy, "nap", NULL}, *const stay[] = {other, "nap", NULL};
+    run(make); run(make2); pid_t naps[20], stays; int ended = 0;
+    for (int i = 0; i < 20; i++) posix_spawn(&naps[i], copy, NULL, NULL, nap, environ);
+    posix_spawn(&stays, other, NULL, NULL, stay, environ); sleep(1);
+    int closed = close_kind("guard-test-nap", NULL); for (int i = 0; i < 20; i++) { int s; ended += waitpid(naps[i], &s, 0) == naps[i] && WIFSIGNALED(s); }
+    is("closes all of one kind", getuid() < 500 || (closed == 20 && ended == 20)); is("and no other", kill(stays, 0) == 0 && waitpid(stays, NULL, WNOHANG) == 0);
+    kill(stays, SIGKILL); waitpid(stays, NULL, 0);
+    char *const again[] = {other, copy, "again", NULL}; int s; char named[] = "/tmp/guard-keep.XXXXXX"; int k = mkstemp(named); dprintf(k, "guard-test-stay x\n"); close(k);
+    posix_spawn(&stays, other, NULL, NULL, again, environ); sleep(1);
+    close_kind("guard-test-nap", NULL); sleep(1); is("a program that starts them brings them back", close_kind("guard-test-nap", named) >= (getuid() >= 500) && waitpid(stays, &s, WNOHANG) == 0); sleep(1);
+    close_kind("guard-test-nap", "/var/empty/nothing"); sleep(1); is("until it is closed as well, unless it is to be kept", getuid() < 500 || waitpid(stays, &s, WNOHANG) == stays);
+    close_kind("guard-test-nap", NULL); if (getuid() < 500) kill(stays, SIGKILL); unlink(named); unlink(copy); unlink(other);
+  }
   pid_t child; char *const sleeper[] = {"/bin/sleep", "20.0815", NULL};
   posix_spawn(&child, sleeper[0], NULL, NULL, sleeper, environ); sleep(1);
   is("sees a program by its name and arguments", keeps("sleep", "20.0815") == 1); is("not with other arguments", keeps("sleep", "20.0816") == 0);
   is("nor under another name", keeps("slee", "20.0815") == 0);
   char file[] = "/tmp/guard-test.XXXXXX"; int f = mkstemp(file);
-  is("cannot tell from an empty file", must_finish(file) == -1);
-  dprintf(f, "sleep 20.0815\n"); is("reads the program and its text from the file", must_finish(file) == 1);
+  is("cannot tell from an empty file", must_finish(file) == -1); is("nor closes anything then", is_kept(file, "caffeinate"));
+  dprintf(f, "sleep 20.0815\n"); is("reads the program and its text from the file", must_finish(file) == 1); is("never closes that program", is_kept(file, "sleep")); is("but another one", !is_kept(file, "caffeinate"));
   ftruncate(f, 0); lseek(f, 0, SEEK_SET); dprintf(f, "sleep 20.0816\n"); is("and sees that it does not run", must_finish(file) == 0);
   close(f); unlink(file); is("without the file nothing has to finish", must_finish(file) == 0); kill(child, SIGTERM);
   // Held still like audiomxd, but on a program of our own that never rests.
