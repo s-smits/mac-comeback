@@ -493,7 +493,7 @@ int main(int argc, char **argv) {
   pid_t audio = find(AUDIO);
   if (audio > 0) kill(audio, SIGCONT); // held by a guard that could not let go
   if (nobody_logged_in() && access(BT_MARK, F_OK) == 0) {
-    hold_bt_stopped(BT);
+    pause_bt_fresh(); // reset any active scan before pausing the fresh daemon
   } else {
     unlink(BT_MARK);
     pid_t bt = find(BT);
