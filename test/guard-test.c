@@ -25,6 +25,7 @@ int main(int argc, char **argv) {
   is("stays when it would be locked", STAY(0, 0, 1e9, "FileVault")); is("stays within 12 hours", STAY(0, 1, 11.9, "12 hours"));
   is("Wi-Fi counts as online", reaches_out("en0", 0xc0a80137)); is("so does a cable", reaches_out("en4", 0x0a4d002d));
   is("an address it gave itself does not", !reaches_out("en0", 0xa9fe0102)); is("nor does Tailscale", !reaches_out("utun4", 0x6479282a)); is("nor does lo0", !reaches_out("lo0", 0x7f000001));
+  is("this Mac has a default route", has_default_route());
   is("this Mac is online", online()); { char at[80] = ""; for (int m = 0; m <= 27; m++) if (rejoin_now(m)) sprintf(at + strlen(at), "%d ", m); is("rejoins after 1, 2, 4, 8 and 16 min", strcmp(at, "1 2 4 8 16 ") == 0); }
   is("hangs from 20 GB of swap", SWAPPED(20)); is("not below it", !SWAPPED(19)); is("not without swap", !SWAPPED(0)); is("99% busy, 42 quick starts and no swap is not hung", !hung((struct window){99, 42, 60, 0}));
   is("52 quick starts are not slow", !slow((struct window){61, 52, 60, 0})); is("40 are", slow((struct window){100, 40, 60, 0}));  is("both measured hangs are one", hung((struct window){100, 18, 60, 41}) && hung((struct window){97, 8, 60, 23}));

@@ -49,6 +49,8 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
+#include <net/if.h>
+#include <net/route.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -129,6 +131,46 @@ static int reaches_out(const char *name, uint32_t address) { // a cable or Wi-Fi
   return strncmp(name, "en", 2) == 0 && address >> 16 != 0xa9fe; // 169.254 a Mac gives itself
 }
 
+static size_t sa_step(const struct sockaddr *sa) {
+  return sa->sa_len > 0 ? (1 + ((sa->sa_len - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t);
+}
+
+// True when the kernel has an active IPv4 default gateway route (0.0.0.0/0).
+// Prevents point-to-point cluster links (e.g. a gateway-less en* cable) from hiding a dead Wi-Fi link.
+static int has_default_route(void) {
+  int mib[] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
+  size_t need = 0;
+  if (sysctl(mib, 6, NULL, &need, NULL, 0) != 0 || need == 0) return 0;
+  char *buf = malloc(need);
+  if (buf == NULL) return 0;
+  int found = 0;
+  if (sysctl(mib, 6, buf, &need, NULL, 0) == 0) {
+    for (char *p = buf; p + sizeof(struct rt_msghdr) <= buf + need;) {
+      struct rt_msghdr *rtm = (struct rt_msghdr *)(void *)p;
+      if (rtm->rtm_msglen == 0 || p + rtm->rtm_msglen > buf + need) break;
+      if ((rtm->rtm_flags & (RTF_UP | RTF_GATEWAY)) == (RTF_UP | RTF_GATEWAY) &&
+          (rtm->rtm_addrs & (RTA_DST | RTA_GATEWAY)) == (RTA_DST | RTA_GATEWAY)) {
+        char *ap = p + sizeof(struct rt_msghdr), *end = p + rtm->rtm_msglen;
+        const struct sockaddr_in *dst = NULL, *mask = NULL;
+        for (int bit = 1; bit <= RTA_NETMASK && ap + sizeof(struct sockaddr) <= end; bit <<= 1) {
+          if (!(rtm->rtm_addrs & bit)) continue;
+          const struct sockaddr *sa = (const struct sockaddr *)(void *)ap;
+          if (bit == RTA_DST && sa->sa_family == AF_INET) dst = (const struct sockaddr_in *)(void *)sa;
+          if (bit == RTA_NETMASK && sa->sa_family == AF_INET) mask = (const struct sockaddr_in *)(void *)sa;
+          ap += sa_step(sa);
+        }
+        if (dst != NULL && dst->sin_addr.s_addr == 0 && (mask == NULL || mask->sin_addr.s_addr == 0)) {
+          found = 1;
+          break;
+        }
+      }
+      p += rtm->rtm_msglen;
+    }
+  }
+  free(buf);
+  return found;
+}
+
 static int online(void) {
   struct ifaddrs *all, *one;
   int found = 0;
@@ -137,7 +179,7 @@ static int online(void) {
     if (one->ifa_addr != NULL && one->ifa_addr->sa_family == AF_INET)
       found |= reaches_out(one->ifa_name, ntohl(((struct sockaddr_in *)(void *)one->ifa_addr)->sin_addr.s_addr));
   freeifaddrs(all);
-  return found;
+  return found && has_default_route();
 }
 
 static int nobody_logged_in(void) {
@@ -207,7 +249,7 @@ static void start_tailscale(void) {
 static void *rejoiner(void *unused) {
   char *const argv[] = {"/usr/bin/killall", "-q", "-9", "bluetoothd", NULL};
   for (int i = 0; i < 12 && !online(); i++) run(argv), sleep(1); // launchd starts it again each time
-  for (int i = 0; i < 20 && !online(); i++) sleep(1);
+  for (int i = 0; i < 15 && !online(); i++) sleep(1);
   if (online()) {
     if (nobody_logged_in()) {
       pause_bt_fresh();
@@ -459,9 +501,15 @@ int main(int argc, char **argv) {
   }
   say("watching; restarts after %d hung minutes in a row", limit);
   int minutes = 0, offline = 0, closed = 0, ts_checked = 0;
-  if (nobody_logged_in() && online()) {
-    start_tailscale();
-    ts_checked = 1;
+  if (nobody_logged_in()) {
+    for (int i = 0; i < 15 && !online(); i++) sleep(1);
+    if (online()) {
+      start_tailscale();
+      ts_checked = 1;
+    } else {
+      say("no default route 15 s after boot: ends Bluetooth to recover Wi-Fi");
+      if (pthread_create(&thread, NULL, rejoiner, NULL) == 0) pthread_detach(thread);
+    }
   }
   const char *told = NULL; // why it was not restarted, as last written down
   for (;;) {

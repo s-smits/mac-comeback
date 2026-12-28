@@ -32,9 +32,9 @@ if [ -n "${COMEBACK_UNLOCK:-}" ]; then
   exit 1
 fi
 
-usual_ssh=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
-near_ssh=(-o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o ControlMaster=no -o ControlPath=none
-  -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
+usual_ssh=(-o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
+near_ssh=(-o ConnectTimeout=4 -o StrictHostKeyChecking=yes -o ControlMaster=no -o ControlPath=none
+  -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
 user_of() { ssh -G "$1" | awk '/^user / { print $2; exit }'; }
 known_as() { ssh -G "$1" | awk '/^hostname / { name = $2 } /^hostkeyalias / { alias = $2 } END { print alias ? alias : name }'; }
 stored() { security find-generic-password -s $item -a "$1" >/dev/null 2>&1; }
@@ -95,13 +95,13 @@ unlock() { # mac, then the way in
 
 # An absent Mac is asked again and again for COMEBACK_LOOK_SECONDS, by its address and over the radio at once.
 keep_looking() { # mac via
-  local until=$((SECONDS + ${COMEBACK_LOOK_SECONDS:-100})) way radio
+  local until=$((SECONDS + ${COMEBACK_LOOK_SECONDS:-45})) way radio
   over_radio "$1" true >/dev/null 2>&1 </dev/null &
   radio=$!
   while :; do
     way=$(way_in "$1" "$2") && enter "$1" $way && { kill $radio 2>/dev/null; return; }
     ((SECONDS < until)) || break
-    sleep 0.5
+    sleep 1
   done
   if wait $radio; then
     tell "$1" "has no network, but answers over the radio link: comeback.sh in $1"
@@ -120,8 +120,8 @@ over_radio() { # mac command...: 255 when no other Mac reaches it
   shift
   for jump in ${up[@]+"${up[@]}"}; do
     [ "$jump" != "$host" ] || continue
-    ssh -o ConnectTimeout=40 "${near_ssh[@]}" -o BatchMode=yes -o "HostKeyAlias=$(known_as "$host")" \
-      -o "ProxyCommand=ssh -o BatchMode=yes -o ConnectTimeout=8 $jump $lib/near connect $host" "$host" "$@"
+    ssh -o ConnectTimeout=15 "${near_ssh[@]}" -o BatchMode=yes -o "HostKeyAlias=$(known_as "$host")" \
+      -o "ProxyCommand=ssh -o BatchMode=yes -o ConnectTimeout=5 $jump $lib/near connect $host" "$host" "$@"
     code=$?
     [ $code = 255 ] || return $code
   done
@@ -135,7 +135,7 @@ way_in() { # mac via: an address and the route to it, where port 22 opens now: f
     nc -z -G 1 -w 1 "$addr" 22 >/dev/null 2>&1 && { echo "$addr ProxyCommand=none"; return; }
   done
   for jump in $2 $cables; do
-    addr=$(ssh -o ConnectTimeout=6 "${usual_ssh[@]}" "$jump" "[ \$(uname) = Darwin ] && quick='-G 1'
+    addr=$(ssh -o ConnectTimeout=4 "${usual_ssh[@]}" "$jump" "[ \$(uname) = Darwin ] && quick='-G 1'
       for a in $all; do nc -z \${quick:-} -w 1 \$a 22 >/dev/null 2>&1 && echo \$a && break; done" 2>/dev/null </dev/null)
     [ -n "$addr" ] && { echo "$addr ProxyJump=$jump"; return; }
   done
@@ -163,7 +163,7 @@ look() {
   local host facts hang via="" away=()
   up=()
   for host in $hosts; do
-    (ssh -o ConnectTimeout=6 "${usual_ssh[@]}" "$host" 'echo mac-is-up
+    (ssh -o ConnectTimeout=4 "${usual_ssh[@]}" "$host" 'echo mac-is-up
       ifconfig | awk "/^[a-z]/ { en = /^en/ } en && \$1 == \"inet\" { printf \"%s \", \$2 } END { print \"\" }"
       grep HUNG /var/log/mac-comeback-guard.log 2>/dev/null | tail -1' </dev/null >"$dir/$host.facts" 2>/dev/null) &
   done
