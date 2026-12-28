@@ -187,9 +187,10 @@ static int nobody_logged_in(void) {
   return stat("/dev/console", &screen) == 0 && screen.st_uid < 500;
 }
 
-static _Atomic pid_t slowed;  // the audiomxd that is held still, 0 for none
-static _Atomic pid_t bt_held; // the bluetoothd held stopped until login, 0 for none
-static _Atomic int ts_busy;   // 1 while local tailscale-up.sh is running
+static _Atomic pid_t slowed;     // the audiomxd that is held still, 0 for none
+static _Atomic pid_t bt_held;    // the bluetoothd held stopped until login, 0 for none
+static _Atomic int want_bt_stop; // 1 while bluetoothd must stay paused until somebody logs in
+static _Atomic int ts_busy;      // 1 while local tailscale-up.sh is running
 
 static int is_at(pid_t pid, const char *path) {
   char at[PROC_PIDPATHINFO_MAXSIZE];
@@ -207,17 +208,16 @@ static pid_t find(const char *path) {
 static void hold_bt_stopped(const char *path) {
   pid_t pid = find(path);
   if (pid <= 0 || !is_at(pid, path)) return;
-  if (kill(pid, SIGSTOP) == 0) {
-    atomic_store(&bt_held, pid);
-    int f = open(BT_MARK, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-    if (f >= 0) close(f);
-  }
+  if (kill(pid, SIGSTOP) == 0) atomic_store(&bt_held, pid);
 }
 
-static void pause_bt_fresh(void) {
+static void pause_bt_until_login(void) {
+  atomic_store(&want_bt_stop, 1);
+  int f = open(BT_MARK, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  if (f >= 0) close(f);
   char *const argv[] = {"/usr/bin/killall", "-q", "-9", "bluetoothd", NULL};
-  run(argv); // drop any active 2.4 GHz scan, then pause the fresh bluetoothd until login
-  for (int i = 0; i < 20 && find(BT) == 0; i++) usleep(100000);
+  run(argv); // reset any active 2.4 GHz scan; hold() catches the fresh pid even after launchd's 10 s throttle
+  usleep(300000);
   hold_bt_stopped(BT);
 }
 
@@ -227,10 +227,10 @@ static void *tailscale_starter(void *unused) {
     int st = run(argv);
     if (st == 0) {
       say("checked Tailscale locally");
-    } else if (nobody_logged_in() && online() && atomic_load(&bt_held) == 0) {
+    } else if (nobody_logged_in() && online() && atomic_load(&want_bt_stop) == 0) {
       // en* has an IP yet Tailscale could not reach controlplane: macOS 27 2.4 GHz BT jam.
       say("Tailscale failed while online with nobody logged in: pausing Bluetooth and retrying");
-      pause_bt_fresh();
+      pause_bt_until_login();
       if (run(argv) == 0) say("Tailscale came up after pausing Bluetooth");
     }
   }
@@ -252,8 +252,8 @@ static void *rejoiner(void *unused) {
   for (int i = 0; i < 15 && !online(); i++) sleep(1);
   if (online()) {
     if (nobody_logged_in()) {
-      pause_bt_fresh();
-      say(atomic_load(&bt_held) ? "back on the network (Bluetooth paused until login)" : "back on the network");
+      pause_bt_until_login();
+      say("back on the network (Bluetooth paused until login)");
       start_tailscale();
     } else {
       say("back on the network");
@@ -275,6 +275,7 @@ static double seconds_used(pid_t pid) { // processor time since its start
 }
 
 static void let_go(void) {
+  atomic_store(&want_bt_stop, 0);
   pid_t pid = atomic_exchange(&slowed, 0);
   if (pid > 0) kill(pid, SIGCONT);
   pid = atomic_exchange(&bt_held, 0);
@@ -288,16 +289,23 @@ static void let_go_and_stop(int signal) { // launchd ends this program: nothing 
 
 static void release_bt_if_logged_in(const char *path) {
   pid_t pid = atomic_load(&bt_held);
-  if (pid == 0) return;
-  if (!is_at(pid, path)) {
+  if (pid > 0 && !is_at(pid, path)) {
     atomic_store(&bt_held, 0);
-    return;
+    pid = 0;
   }
   if (!nobody_logged_in()) {
-    atomic_store(&bt_held, 0);
-    unlink(BT_MARK);
-    kill(pid, SIGCONT);
-    say("somebody logged in: Bluetooth runs again");
+    int was = atomic_exchange(&want_bt_stop, 0);
+    if (pid > 0 || was) {
+      atomic_store(&bt_held, 0);
+      unlink(BT_MARK);
+      if (pid > 0) kill(pid, SIGCONT);
+      say("somebody logged in: Bluetooth runs again");
+    }
+    return;
+  }
+  if (atomic_load(&want_bt_stop) && pid == 0) {
+    hold_bt_stopped(path);
+    if (atomic_load(&bt_held) > 0) say("paused respawned Bluetooth until login");
   }
 }
 
@@ -493,7 +501,7 @@ int main(int argc, char **argv) {
   pid_t audio = find(AUDIO);
   if (audio > 0) kill(audio, SIGCONT); // held by a guard that could not let go
   if (nobody_logged_in() && access(BT_MARK, F_OK) == 0) {
-    pause_bt_fresh(); // reset any active scan before pausing the fresh daemon
+    pause_bt_until_login(); // reset any active scan; hold() catches respawn even after launchd throttle
   } else {
     unlink(BT_MARK);
     pid_t bt = find(BT);
