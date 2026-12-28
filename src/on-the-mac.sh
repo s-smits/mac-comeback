@@ -13,7 +13,7 @@ if [ "$1" = remove ]; then
     rm -f "$daemons/mac-comeback.$job.plist" "/var/log/mac-comeback-$job.log"
   done
   "$firewall" --remove "$lib/near" >/dev/null || true
-  rm -f "$lib/hang-guard" "$lib/near" "$lib/password-works.py" "$lib/tailscale-up.sh" "$lib/returns" "$lib/keep" /var/db/mac-comeback/restarted
+  rm -f "$lib/hang-guard" "$lib/near" "$lib/password-works.py" "$lib/tailscale-up.sh" "$lib/returns" "$lib/keep" /var/db/mac-comeback/restarted /var/db/mac-comeback/bt-paused
   rmdir "$lib" /var/db/mac-comeback 2>/dev/null || true
   echo "removed; sleep with the lid closed stays off until: sudo pmset -a disablesleep 0"
   exit

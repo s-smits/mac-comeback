@@ -31,8 +31,10 @@
 // a stored password works) and within APART_HOURS of its previous restart. It asks again every minute, so a
 // Mac that still hangs once that reason has gone is restarted then.
 //
-// While nobody is logged in and the Mac has had no address for a minute, it ends Bluetooth for 12 seconds, and
-// again after 2, 4, 8 minutes and so on; launchd starts Bluetooth again. README.md says why.
+// While nobody is logged in and the Mac has had no address for a minute, it ends Bluetooth until the link
+// returns (up to 12 s) and then holds Bluetooth stopped until somebody logs in, so macOS 27 cannot jam
+// 2.4 GHz again once Bluetooth restarts. It also starts the Tailscale app locally once online, so a changed
+// DHCP address never leaves Tailscale stopped. README.md says why.
 //
 // While nobody is logged in, it slows down an audiomxd that takes LOOP % of a processor core or more: macOS 27
 // then calls a helper without a pause that only works for a logged-in user. It may run 10 ms of every second, so
@@ -64,7 +66,9 @@
 
 #define LIB "/usr/local/libexec/mac-comeback/"
 #define STATE "/var/db/mac-comeback"
+#define BT_MARK STATE "/bt-paused"
 #define AUDIO "/usr/libexec/audiomxd"
+#define BT "/usr/sbin/bluetoothd"
 enum { BUSY = 95, SWAP = 20, QUICK = 500, FULL = 95, CLOSINGS = 3, APART_HOURS = 12, LOOP = 10 };
 
 extern char **environ;
@@ -141,17 +145,9 @@ static int nobody_logged_in(void) {
   return stat("/dev/console", &screen) == 0 && screen.st_uid < 500;
 }
 
-static void *rejoiner(void *unused) {
-  char *const argv[] = {"/usr/bin/killall", "-q", "-9", "bluetoothd", NULL};
-  for (int i = 0; i < 12; i++) run(argv), sleep(1); // launchd starts it again each time
-  for (int i = 0; i < 20 && !online(); i++) sleep(1);
-  say(online() ? "back on the network" : "still no network");
-  return unused;
-}
-
-static int rejoin_now(int offline) { return offline > 0 && (offline & (offline - 1)) == 0; }
-
-static _Atomic pid_t slowed; // the audiomxd that is held still, 0 for none
+static _Atomic pid_t slowed;  // the audiomxd that is held still, 0 for none
+static _Atomic pid_t bt_held; // the bluetoothd held stopped until login, 0 for none
+static _Atomic int ts_busy;   // 1 while local tailscale-up.sh is running
 
 static int is_at(pid_t pid, const char *path) {
   char at[PROC_PIDPATHINFO_MAXSIZE];
@@ -166,6 +162,68 @@ static pid_t find(const char *path) {
   return 0;
 }
 
+static void hold_bt_stopped(const char *path) {
+  pid_t pid = find(path);
+  if (pid <= 0 || !is_at(pid, path)) return;
+  if (kill(pid, SIGSTOP) == 0) {
+    atomic_store(&bt_held, pid);
+    int f = open(BT_MARK, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (f >= 0) close(f);
+  }
+}
+
+static void pause_bt_fresh(void) {
+  char *const argv[] = {"/usr/bin/killall", "-q", "-9", "bluetoothd", NULL};
+  run(argv); // drop any active 2.4 GHz scan, then pause the fresh bluetoothd until login
+  for (int i = 0; i < 20 && find(BT) == 0; i++) usleep(100000);
+  hold_bt_stopped(BT);
+}
+
+static void *tailscale_starter(void *unused) {
+  char *const argv[] = {"/bin/bash", LIB "tailscale-up.sh", NULL};
+  if (access(LIB "tailscale-up.sh", R_OK) == 0) {
+    int st = run(argv);
+    if (st == 0) {
+      say("checked Tailscale locally");
+    } else if (nobody_logged_in() && online() && atomic_load(&bt_held) == 0) {
+      // en* has an IP yet Tailscale could not reach controlplane: macOS 27 2.4 GHz BT jam.
+      say("Tailscale failed while online with nobody logged in: pausing Bluetooth and retrying");
+      pause_bt_fresh();
+      if (run(argv) == 0) say("Tailscale came up after pausing Bluetooth");
+    }
+  }
+  atomic_store(&ts_busy, 0);
+  return unused;
+}
+
+static void start_tailscale(void) {
+  if (access(LIB "tailscale-up.sh", R_OK) != 0) return;
+  if (atomic_exchange(&ts_busy, 1) != 0) return;
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, tailscale_starter, NULL) == 0) pthread_detach(thread);
+  else atomic_store(&ts_busy, 0);
+}
+
+static void *rejoiner(void *unused) {
+  char *const argv[] = {"/usr/bin/killall", "-q", "-9", "bluetoothd", NULL};
+  for (int i = 0; i < 12 && !online(); i++) run(argv), sleep(1); // launchd starts it again each time
+  for (int i = 0; i < 20 && !online(); i++) sleep(1);
+  if (online()) {
+    if (nobody_logged_in()) {
+      pause_bt_fresh();
+      say(atomic_load(&bt_held) ? "back on the network (Bluetooth paused until login)" : "back on the network");
+      start_tailscale();
+    } else {
+      say("back on the network");
+    }
+  } else {
+    say("still no network");
+  }
+  return unused;
+}
+
+static int rejoin_now(int offline) { return offline > 0 && (offline & (offline - 1)) == 0; }
+
 static double seconds_used(pid_t pid) { // processor time since its start
   struct proc_taskinfo t;
   mach_timebase_info_data_t base;
@@ -177,6 +235,8 @@ static double seconds_used(pid_t pid) { // processor time since its start
 static void let_go(void) {
   pid_t pid = atomic_exchange(&slowed, 0);
   if (pid > 0) kill(pid, SIGCONT);
+  pid = atomic_exchange(&bt_held, 0);
+  if (pid > 0) kill(pid, SIGCONT);
 }
 
 static void let_go_and_stop(int signal) { // launchd ends this program: nothing may stay held
@@ -184,7 +244,23 @@ static void let_go_and_stop(int signal) { // launchd ends this program: nothing 
   _exit(128 + signal);
 }
 
+static void release_bt_if_logged_in(const char *path) {
+  pid_t pid = atomic_load(&bt_held);
+  if (pid == 0) return;
+  if (!is_at(pid, path)) {
+    atomic_store(&bt_held, 0);
+    return;
+  }
+  if (!nobody_logged_in()) {
+    atomic_store(&bt_held, 0);
+    unlink(BT_MARK);
+    kill(pid, SIGCONT);
+    say("somebody logged in: Bluetooth runs again");
+  }
+}
+
 static void hold(const char *path) { // once a second
+  release_bt_if_logged_in(BT);
   pid_t pid = atomic_load(&slowed);
   if (pid == 0) return;
   if (!is_at(pid, path)) { // it ended; its number may be another program's by now
@@ -374,8 +450,19 @@ int main(int argc, char **argv) {
   signal(SIGTERM, let_go_and_stop);
   pid_t audio = find(AUDIO);
   if (audio > 0) kill(audio, SIGCONT); // held by a guard that could not let go
+  if (nobody_logged_in() && access(BT_MARK, F_OK) == 0) {
+    hold_bt_stopped(BT);
+  } else {
+    unlink(BT_MARK);
+    pid_t bt = find(BT);
+    if (bt > 0) kill(bt, SIGCONT);
+  }
   say("watching; restarts after %d hung minutes in a row", limit);
-  int minutes = 0, offline = 0, closed = 0;
+  int minutes = 0, offline = 0, closed = 0, ts_checked = 0;
+  if (nobody_logged_in() && online()) {
+    start_tailscale();
+    ts_checked = 1;
+  }
   const char *told = NULL; // why it was not restarted, as last written down
   for (;;) {
     audio = find(AUDIO);
@@ -387,9 +474,14 @@ int main(int argc, char **argv) {
       say("audiomxd takes %.0f%% of a core with nobody logged in: slowed down", used * 100 / 60);
       atomic_store(&slowed, audio);
     }
+    int was_offline = offline;
     offline = online() ? 0 : offline + 1;
+    if (offline == 0 && nobody_logged_in() && (was_offline > 0 || !ts_checked)) {
+      start_tailscale();
+      ts_checked = 1;
+    }
     if (rejoin_now(offline) && nobody_logged_in()) {
-      say("no network for %d min: ends Bluetooth for 12 s", offline);
+      say("no network for %d min: ends Bluetooth to recover Wi-Fi", offline);
       if (pthread_create(&thread, NULL, rejoiner, NULL) == 0) pthread_detach(thread);
     }
     if (!hung(w) && !full(c)) {

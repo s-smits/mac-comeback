@@ -58,7 +58,7 @@ case "$state" in
     exit 255 ;;
 esac
 EOF
-look() { env HOME=$H PATH=$S/bin:$PATH bash "$H/comeback.sh"; }
+look() { env "HOME=$H" "PATH=$S/bin:$PATH" bash "$H/comeback.sh"; }
 L=$H/.local/state/mac-comeback/comeback.log; D=${L%/*}; n() { grep -c "$1" "$L" 2>/dev/null; }
 echo right >"$S/state/pw.air3"; echo wrong >"$S/state/pw.air4"
 echo locked >"$S/state/air3"; echo locked >"$S/state/air4"; echo locked >"$S/state/air5"
@@ -82,7 +82,7 @@ mv "$S/calls" "$S/calls.before"; echo radio >"$S/state/air3"; look; look
 check "reaches a Mac without network over the radio, told once" 1 "$(n 'air3: has no network, but answers over the radio link')"
 check "asks another Mac for it, never itself" 0 "$(grep 'near connect air3' "$S/calls" | grep -c 'air3 /usr/local')"
 check "starts at the first Mac of the list that is up" 1 "$(grep 'near connect air3' "$S/calls" | head -1 | grep -c '=8 air4 ')"
-check "in: opens SSH over the radio" tailscale-is-up "$(env HOME=$H PATH=$S/bin:$PATH bash "$H/comeback.sh" in air3 true)"
+check "in: opens SSH over the radio" tailscale-is-up "$(env "HOME=$H" "PATH=$S/bin:$PATH" bash "$H/comeback.sh" in air3 true)"
 echo up >"$S/state/air3"; look; check "and is back from the radio" back "$([ -f "$D/air3.told" ] && echo told || echo back)"
 for h in 2 3 4 5; do echo dead >"$S/state/air$h"; done; before=$(wc -l <"$L"); touch -t "$(date -v-20M +%Y%m%d%H%M)" "$D"/air{2,3,4,5}.missed; look
 check "offline itself, it says nothing" "$before" "$(wc -l <"$L")"

@@ -80,6 +80,15 @@ int main(int argc, char **argv) {
   kill(child, SIGSTOP); atomic_store(&slowed, child); usleep(100000); at = seconds_used(child); sleep(1); is("held, it uses nothing", seconds_used(child) - at < 0.01);
   let_go(); is("let go, it runs on", runs_on(child) && atomic_load(&slowed) == 0);
   atomic_store(&slowed, child); hold("/usr/bin/true"); is("leaves a number alone that became another program", atomic_load(&slowed) == 0); is("and that one keeps running", runs_on(child));
+  // Bluetooth hold uses the same stop/release safety: paused until login or let_go(), never touches a recycled pid.
+  hold_bt_stopped("/usr/bin/yes"); is("holds a target stopped like bluetoothd", atomic_load(&bt_held) == child);
+  usleep(100000); at = seconds_used(child); sleep(1); is("held like bluetoothd, it uses nothing", seconds_used(child) - at < 0.01);
+  release_bt_if_logged_in("/usr/bin/yes");
+  is("releases bluetoothd hold on login", atomic_load(&bt_held) == (alone ? child : 0));
+  if (alone) { let_go(); is("let_go releases bluetoothd hold", atomic_load(&bt_held) == 0 && runs_on(child)); }
+  else { is("released on login, it runs on", runs_on(child)); }
+  atomic_store(&bt_held, child); release_bt_if_logged_in("/usr/bin/true");
+  is("clears bluetoothd hold if pid became another program", atomic_load(&bt_held) == 0 && runs_on(child));
   kill(child, SIGSTOP); usleep(100000); at = seconds_used(child); kill(child, SIGKILL); struct rusage bill; int end; wait4(child, &end, 0, &bill);
   is("measures processor time as the kernel does", fabs(at - (bill.ru_utime.tv_sec + bill.ru_stime.tv_sec + (bill.ru_utime.tv_usec + bill.ru_stime.tv_usec) / 1e6)) < 0.01);
   return bad;

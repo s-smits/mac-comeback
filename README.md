@@ -10,9 +10,9 @@ It is made for a few Macs at home or in an office that work without a screen, an
 | It is full: 95% of the programs or open files macOS allows are taken, for 10 minutes | It closes the program there is far too much of; if that does not help, the same restart | `hang-guard`, on that Mac |
 | It waits at the locked FileVault disk | It gets the account password over SSH and opens the disk | `comeback.sh`, on the Mac that stays on |
 | It is open, but has no network for 20 seconds | It offers its SSH from radio to radio, as AirDrop does | `near`, on every Mac |
-| It has no network for a minute | It ends Bluetooth for 12 seconds, which brought the Wi-Fi back each time | `hang-guard` |
+| It has no network for a minute | It ends Bluetooth until Wi-Fi returns, then pauses Bluetooth until somebody logs in | `hang-guard` |
 | macOS 27 keeps its audio service busy because nobody is logged in | It slows that service down until somebody logs in | `hang-guard` |
-| Tailscale did not start without a login | It is started | `comeback.sh` |
+| Tailscale did not start without a login | It is started locally as soon as the network is up, and checked by `comeback.sh` as a fallback | `hang-guard`, `comeback.sh` |
 
 In a trial with a limit of 10 minutes, a MacBook Air was back on Tailscale 67 seconds after its guard restarted it. Nobody touched it.
 
@@ -20,7 +20,9 @@ In a trial with a limit of 10 minutes, a MacBook Air was back on Tailscale 67 se
 
 **FileVault can be opened over SSH from macOS 26.** After a restart the Mac answers SSH on the local network with `This system is locked` and takes the account password. Keys do not work there, and offering them can use up the attempts. See `man apple_ssh_and_filevault`. macOS 15 and older cannot do it.
 
-**macOS 27 can lose 2.4 GHz after such an unlock.** One M1 MacBook Air (macOS 27.2.1, with a Bluetooth keyboard and mouse) heard no 2.4 GHz network at all after a remote unlock, while 5 GHz worked. It lasted until somebody logged in. Switching the Wi-Fi off and on did not help. Ending `bluetoothd` for 12 seconds did, in both trials: the network was back within 23 seconds. Bluetooth starts again by itself. At the login screen it keeps looking for the keyboard and mouse on the same band, which is the likely reason, but we did not prove that. An Air with macOS 26.7.5 had no such trouble.
+**macOS 27 can lose 2.4 GHz after such an unlock.** One M1 MacBook Air (macOS 27.2.1, with a Bluetooth keyboard and mouse) heard no 2.4 GHz network at all after a remote unlock, while 5 GHz worked. It lasted until somebody logged in. Switching the Wi-Fi off and on did not help. Ending `bluetoothd` brought the association back, but once `bluetoothd` restarted it could jam the 2.4 GHz link back to 100% packet loss even with Bluetooth controller power at 0 and an active IP on `en0`. Pausing the fresh `bluetoothd` with `SIGSTOP` until somebody logs in keeps 2.4 GHz clean (2 to 8 ms to the router, 0% loss) and resumes Bluetooth within a second of login. An Air with macOS 26.7.5 had no such trouble.
+
+**Starting Tailscale locally avoids waiting on LAN discovery.** The Mac app stops its tunnel when nobody is logged in. Starting `tailscale-up.sh` from `hang-guard` itself once `en*` has an address brings Tailscale up in a few seconds even if DHCP assigns a new LAN IP or mDNS is quiet; `comeback.sh` keeps calling it as a fallback.
 
 **SSH works from radio to radio.** macOS can link two Macs directly on 5 GHz (AWDL, the link under AirDrop), without a router and with nobody logged in. `near` carries SSH over it. All 20 pairs of five Airs, with macOS 15, 26 and 27, reached each other. While a Mac looks for another one its own Wi-Fi gets a little slower: 12 ms instead of 5 ms to the router, with no lost packets.
 
