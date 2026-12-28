@@ -83,7 +83,9 @@ check "reaches a Mac without network over the radio, told once" 1 "$(n 'air3: ha
 check "asks another Mac for it, never itself" 0 "$(grep 'near connect air3' "$S/calls" | grep -c 'air3 /usr/local')"
 check "starts at the first Mac of the list that is up" 1 "$(grep 'near connect air3' "$S/calls" | head -1 | grep -c '=5 air4 ')"
 check "in: opens SSH over the radio" tailscale-is-up "$(env "HOME=$H" "PATH=$S/bin:$PATH" bash "$H/comeback.sh" in air3 true)"
-echo up >"$S/state/air3"; look; check "and is back from the radio" back "$([ -f "$D/air3.told" ] && echo told || echo back)"
+echo up >"$S/state/air3"
+check "in: prefers LAN when reachable" mac-is-up "$(env "HOME=$H" "PATH=$S/bin:$PATH" bash "$H/comeback.sh" in air3 true | head -1)"
+look; check "and is back from the radio" back "$([ -f "$D/air3.told" ] && echo told || echo back)"
 for h in 2 3 4 5; do echo dead >"$S/state/air$h"; done; before=$(wc -l <"$L"); touch -t "$(date -v-20M +%Y%m%d%H%M)" "$D"/air{2,3,4,5}.missed; look
 check "offline itself, it says nothing" "$before" "$(wc -l <"$L")"
 check "no password in the log" 0 "$(grep -cE 'right|wrong' "$L")"

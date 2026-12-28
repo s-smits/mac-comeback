@@ -92,6 +92,19 @@ static void say(const char *format, ...) {
   (void)!write(STDOUT_FILENO, line, n);
 }
 
+static int run_quiet(char *const argv[]) {
+  pid_t child;
+  int status;
+  posix_spawn_file_actions_t act;
+  posix_spawn_file_actions_init(&act);
+  posix_spawn_file_actions_addopen(&act, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(&act, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  int err = posix_spawn(&child, argv[0], &act, NULL, argv, environ);
+  posix_spawn_file_actions_destroy(&act);
+  if (err != 0) return -1;
+  return waitpid(child, &status, 0) == child ? status : -1;
+}
+
 static int run(char *const argv[]) {
   pid_t child;
   int status;
@@ -135,9 +148,9 @@ static size_t sa_step(const struct sockaddr *sa) {
   return sa->sa_len > 0 ? (1 + ((sa->sa_len - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t);
 }
 
-// True when the kernel has an active IPv4 default gateway route (0.0.0.0/0).
+// Finds the active IPv4 default gateway route (0.0.0.0/0).
 // Prevents point-to-point cluster links (e.g. a gateway-less en* cable) from hiding a dead Wi-Fi link.
-static int has_default_route(void) {
+static int default_gateway(struct in_addr *gw) {
   int mib[] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
   size_t need = 0;
   if (sysctl(mib, 6, NULL, &need, NULL, 0) != 0 || need == 0) return 0;
@@ -151,15 +164,18 @@ static int has_default_route(void) {
       if ((rtm->rtm_flags & (RTF_UP | RTF_GATEWAY)) == (RTF_UP | RTF_GATEWAY) &&
           (rtm->rtm_addrs & (RTA_DST | RTA_GATEWAY)) == (RTA_DST | RTA_GATEWAY)) {
         char *ap = p + sizeof(struct rt_msghdr), *end = p + rtm->rtm_msglen;
-        const struct sockaddr_in *dst = NULL, *mask = NULL;
+        const struct sockaddr_in *dst = NULL, *gate = NULL, *mask = NULL;
         for (int bit = 1; bit <= RTA_NETMASK && ap + sizeof(struct sockaddr) <= end; bit <<= 1) {
           if (!(rtm->rtm_addrs & bit)) continue;
           const struct sockaddr *sa = (const struct sockaddr *)(void *)ap;
           if (bit == RTA_DST && sa->sa_family == AF_INET) dst = (const struct sockaddr_in *)(void *)sa;
+          if (bit == RTA_GATEWAY && sa->sa_family == AF_INET) gate = (const struct sockaddr_in *)(void *)sa;
           if (bit == RTA_NETMASK && sa->sa_family == AF_INET) mask = (const struct sockaddr_in *)(void *)sa;
           ap += sa_step(sa);
         }
-        if (dst != NULL && dst->sin_addr.s_addr == 0 && (mask == NULL || mask->sin_addr.s_addr == 0)) {
+        if (dst != NULL && dst->sin_addr.s_addr == 0 && (mask == NULL || mask->sin_addr.s_addr == 0) &&
+            gate != NULL && gate->sin_addr.s_addr != 0) {
+          if (gw != NULL) *gw = gate->sin_addr;
           found = 1;
           break;
         }
@@ -169,6 +185,22 @@ static int has_default_route(void) {
   }
   free(buf);
   return found;
+}
+
+static int has_default_route(void) { return default_gateway(NULL); }
+
+static int has_tailscale(void) {
+  return access("/Applications/Tailscale.app/Contents/MacOS/Tailscale", X_OK) == 0 ||
+         access("/opt/homebrew/bin/tailscale", X_OK) == 0 ||
+         access("/usr/local/bin/tailscale", X_OK) == 0;
+}
+
+static int gateway_answers(void) {
+  struct in_addr gw;
+  char ip[INET_ADDRSTRLEN];
+  if (!default_gateway(&gw) || inet_ntop(AF_INET, &gw, ip, sizeof ip) == NULL) return 0;
+  char *const argv[] = {"/sbin/ping", "-n", "-q", "-c", "1", "-t", "2", ip, NULL};
+  return run_quiet(argv) == 0;
 }
 
 static int online(void) {
@@ -223,23 +255,22 @@ static void pause_bt_until_login(void) {
 
 static void *tailscale_starter(void *unused) {
   char *const argv[] = {"/bin/bash", LIB "tailscale-up.sh", NULL};
-  if (access(LIB "tailscale-up.sh", R_OK) == 0) {
-    int st = run(argv);
-    if (st == 0) {
-      say("checked Tailscale locally");
-    } else if (nobody_logged_in() && online() && atomic_load(&want_bt_stop) == 0) {
-      // en* has an IP yet Tailscale could not reach controlplane: macOS 27 2.4 GHz BT jam.
-      say("Tailscale failed while online with nobody logged in: pausing Bluetooth and retrying");
-      pause_bt_until_login();
-      if (run(argv) == 0) say("Tailscale came up after pausing Bluetooth");
-    }
+  int use_ts = has_tailscale() && access(LIB "tailscale-up.sh", R_OK) == 0;
+  int ok = use_ts ? (run(argv) == 0) : gateway_answers();
+  if (ok) {
+    if (use_ts) say("checked Tailscale locally");
+  } else if (nobody_logged_in() && online() && atomic_load(&want_bt_stop) == 0) {
+    // en* has an IP and default route yet packets do not pass: macOS 27 2.4 GHz BT jam.
+    say("%s failed while online with nobody logged in: pausing Bluetooth and retrying", use_ts ? "Tailscale" : "gateway check");
+    pause_bt_until_login();
+    if (use_ts ? (run(argv) == 0) : gateway_answers())
+      say("%s recovered after pausing Bluetooth", use_ts ? "Tailscale" : "network");
   }
   atomic_store(&ts_busy, 0);
   return unused;
 }
 
 static void start_tailscale(void) {
-  if (access(LIB "tailscale-up.sh", R_OK) != 0) return;
   if (atomic_exchange(&ts_busy, 1) != 0) return;
   pthread_t thread;
   if (pthread_create(&thread, NULL, tailscale_starter, NULL) == 0) pthread_detach(thread);

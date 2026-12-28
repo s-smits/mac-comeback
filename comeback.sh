@@ -209,7 +209,13 @@ case "$1" in
     security add-generic-password -U -s $item -a "$host" -l "$item $host" -T /usr/bin/security -w && try_password "$host"
     ;;
   try) try_password "$host" ;;
-  in) up=($hosts); over_radio "$host" "${@:3}" ;;
+  in)
+    if way=$(way_in "$host" ""); then
+      read -r addr route <<<"$way"
+      exec ssh "${near_ssh[@]}" -o "HostKeyAlias=$(known_as "$host")" -o "$route" -o "HostName=$addr" "$host" "${@:3}"
+    fi
+    up=($hosts); over_radio "$host" "${@:3}"
+    ;;
   forget)
     ssh "${usual_ssh[@]}" "$host" "sudo -n rm -f $lib/returns" </dev/null || echo "$host does not answer: it keeps $lib/returns" >&2
     security delete-generic-password -s $item -a "$host" >/dev/null 2>&1 && echo "forgotten"

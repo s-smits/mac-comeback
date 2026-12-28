@@ -12,7 +12,7 @@ It is made for a few Macs at home or in an office that work without a screen, an
 | It is open, but has no network for 20 seconds | It offers its SSH from radio to radio, as AirDrop does | `near`, on every Mac |
 | It has no network for a minute | It ends Bluetooth until Wi-Fi returns, then pauses Bluetooth until somebody logs in | `hang-guard` |
 | macOS 27 keeps its audio service busy because nobody is logged in | It slows that service down until somebody logs in | `hang-guard` |
-| Tailscale did not start without a login | It is started locally as soon as the network is up, and checked by `comeback.sh` as a fallback | `hang-guard`, `comeback.sh` |
+| Tailscale did not start without a login | It is started locally as soon as the network is up, and checked by `comeback.sh` as a fallback (optional: plain LAN, Bonjour, cable jump, and radio all work without Tailscale) | `hang-guard`, `comeback.sh` |
 
 In a trial with a limit of 10 minutes, a MacBook Air was back on Tailscale 67 seconds after its guard restarted it. Nobody touched it.
 
