@@ -35,8 +35,8 @@ launchctl bootout "gui/$(id -u)/mac-comeback.look" 2>/dev/null || true
 rm -f "$agent"
 [ -z "$remove" ] || exit 0
 # Not a Background job: macOS holds those back when this Mac is busy, which made one unlock take two minutes.
-/usr/libexec/PlistBuddy -c "Add :Label string mac-comeback.look" -c "Add :RunAtLoad bool true" -c "Add :StartInterval integer 20" \
+/usr/libexec/PlistBuddy -c "Add :Label string mac-comeback.look" -c "Add :RunAtLoad bool true" -c "Add :StartInterval integer 10" \
   -c "Add :ProcessType string Interactive" -c "Add :ProgramArguments array" -c "Add :ProgramArguments:0 string $PWD/comeback.sh" \
   "$agent" >/dev/null
 launchctl bootstrap "gui/$(id -u)" "$agent"
-echo "this Mac looks after them every 20 seconds. Next, for each one: ./comeback.sh set <mac>"
+echo "this Mac looks after them every 10 seconds. Next, for each one: ./comeback.sh set <mac>"

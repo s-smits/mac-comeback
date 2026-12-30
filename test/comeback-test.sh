@@ -48,6 +48,9 @@ case "$state" in
   full) echo "exec request failed on channel 0" >&2; exit 255 ;;
   radio) case "$all" in *"near connect "*) echo tailscale-is-up; exit 0 ;; esac; exit 255 ;;
   no-tail) [ -n "$near" ] || exit 255; echo up >"$S/state/$host"; printf 'mac-is-up\ntailscale-is-up\n' ;;
+  wedged-wifi) [ -n "$near" ] || exit 255; echo up >"$S/state/$host"; printf 'mac-is-up\nwifi-reset\n' ;;
+  blip) [ -n "$near" ] || { [ -f "$S/state/blip.$host" ] && { printf 'mac-is-up\n192.168.1.9\n\n'; exit 0; }; touch "$S/state/blip.$host"; exit 255; }; printf 'mac-is-up\n' ;;
+  lan-only) [ -n "$near" ] || exit 255; printf 'mac-is-up\n' ;;
   locked)
     [ -n "$near" ] || exit 255
     case "$all" in *PubkeyAuthentication=no*)
@@ -73,7 +76,7 @@ check "no other prompt gets the password" no "$([ -f "$S/leaks" ] && echo yes ||
 echo far-locked >"$S/state/air3"; look; check "unlocks through another Mac" 2 "$(n 'air3: had restarted')"
 look; echo cable-locked >"$S/state/air3"; look; check "unlocks over the cable" 3 "$(n 'air3: had restarted')"
 echo dead >"$S/state/air5"; look; check "a fresh miss is quiet" 0 "$(n 'air5: answers neither')"
-touch -t "$(date -v-20M +%Y%m%d%H%M)" "$D/air5.missed"; look; look; check "a long miss is told once" 1 "$(n 'air5: answers neither')"
+touch -t "$(date -v-4M +%Y%m%d%H%M)" "$D/air5.missed"; look; look; check "a 3+ min miss is told once" 1 "$(n 'air5: answers neither')"
 echo full >"$S/state/air3"; look; look; check "tells once of a Mac that starts no program" 1 "$(n 'air3: lets SSH in but starts no program')"
 echo up >"$S/state/air3"; look; check "and is back from that" back "$([ -f "$D/air3.told" ] && echo told || echo back)"
 echo "2026 HUNG for 60 min: restarting" >"$S/state/hang.air2"; look; look; check "a hang is passed on once" 1 "$(n 'air2: 2026 HUNG')"
@@ -88,5 +91,45 @@ check "in: prefers LAN when reachable" mac-is-up "$(env "HOME=$H" "PATH=$S/bin:$
 look; check "and is back from the radio" back "$([ -f "$D/air3.told" ] && echo told || echo back)"
 for h in 2 3 4 5; do echo dead >"$S/state/air$h"; done; before=$(wc -l <"$L"); touch -t "$(date -v-20M +%Y%m%d%H%M)" "$D"/air{2,3,4,5}.missed; look
 check "offline itself, it says nothing" "$before" "$(wc -l <"$L")"
+# Hardened LAN-first recovery, blip recheck, persistent LAN-only alert, and tailscale-up.sh edge cases.
+for h in 2 3 4 5; do echo up >"$S/state/air$h"; done; look
+: >"$S/calls"
+echo wedged-wifi >"$S/state/air2"; look
+check "requests Wi-Fi reset over LAN when WAN is wedged" 1 "$(n 'air2: outbound Wi-Fi wedged; reset requested')"
+check "LAN recovery does not spin up AWDL radio" 0 "$(grep -c 'near connect air2' "$S/calls")"
+rm -f "$S/state/blip.air2"; echo blip >"$S/state/air2"; look
+check "transient blip rechecks direct SSH without false alarm" 0 "$(n 'air2: answers on the local network only')"
+echo lan-only >"$S/state/air2"; look
+check "persistent LAN-only host alerts once" 1 "$(n 'air2: answers on the local network only')"
+# Direct tailscale-up.sh tests: false-green BackendState=Running+Online=false and --recover wifi-reset.
+stub fake-ts <<'EOF'
+case "$1" in
+  status)
+    if [ -f "$S/ts_fixed" ]; then echo '{"BackendState":"Running","Self":{"Online":true,"HostName":"air-test"}}'
+    else echo '{"BackendState":"Running","Self":{"Online":false,"HostName":"air-test"}}'; fi ;;
+  up) touch "$S/ts_fixed"; exit 0 ;;
+esac
+EOF
+stub scutil <<'EOF'
+case "$*" in
+  "--nc status Tailscale") [ -f "$S/ts_stopped" ] && echo Disconnected || echo Connected ;;
+  "--nc stop Tailscale") touch "$S/ts_stopped"; echo stopped >>"$S/ts_log" ;;
+  "--nc start Tailscale") rm -f "$S/ts_stopped"; echo started >>"$S/ts_log" ;;
+esac
+EOF
+stub wan-ok <<<'exit 0'
+stub wan-fail <<<'exit 1'
+stub route <<<'exit 0'
+stub pgrep <<<'echo 99999'
+stub sudo <<'EOF'
+echo "$*" >>"$S/sudo_log"
+exit 0
+EOF
+out=$(env "PATH=$S/bin:$PATH" "S=$S" "TAILSCALE_CLI=$S/bin/fake-ts" "TAILSCALE_WAN_PROBE=$S/bin/wan-ok" bash "$here/../src/tailscale-up.sh")
+check "false-green Online=false triggers bounce and recovers" "tailscale-is-up" "$out"
+check "wedged Connected tunnel is stopped before start" "1 1" "$(grep -c '^stopped$' "$S/ts_log") $(grep -c '^started$' "$S/ts_log")"
+rm -f "$S/ts_fixed" "$S/sudo_log"
+out=$(env "PATH=$S/bin:$PATH" "S=$S" "TAILSCALE_CLI=$S/bin/fake-ts" "TAILSCALE_WAN_PROBE=$S/bin/wan-fail" bash "$here/../src/tailscale-up.sh" --recover)
+check "--recover with dead WAN signals hang-guard SIGUSR1 and emits wifi-reset" "wifi-reset 1" "$out $(grep -c 'kill -USR1 99999' "$S/sudo_log")"
 check "no password in the log" 0 "$(grep -cE 'right|wrong' "$L")"
 rm -r "$S"; exit $bad

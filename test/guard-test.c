@@ -26,7 +26,23 @@ int main(int argc, char **argv) {
   is("Wi-Fi counts as online", reaches_out("en0", 0xc0a80137)); is("so does a cable", reaches_out("en4", 0x0a4d002d));
   is("an address it gave itself does not", !reaches_out("en0", 0xa9fe0102)); is("nor does Tailscale", !reaches_out("utun4", 0x6479282a)); is("nor does lo0", !reaches_out("lo0", 0x7f000001));
   is("this Mac has a default route", has_default_route());
-  is("this Mac is online", online()); { char at[80] = ""; for (int m = 0; m <= 27; m++) if (rejoin_now(m)) sprintf(at + strlen(at), "%d ", m); is("rejoins after 1, 2, 4, 8 and 16 min", strcmp(at, "1 2 4 8 16 ") == 0); }
+  is("this Mac is online", online());
+  {
+    char at[80] = "";
+    for (int s = 0; s <= 650; s++) if (rejoin_now(s)) sprintf(at + strlen(at), "%d ", s);
+    is("rejoins after 15, 45, 120, 300 and 600 s", strcmp(at, "15 45 120 300 600 ") == 0);
+  }
+  is("Wi-Fi backoff schedule is 0, 60, 180, 300, 300 s",
+     wifi_backoff_s(0) == 0 && wifi_backoff_s(1) == 60 && wifi_backoff_s(2) == 180 &&
+     wifi_backoff_s(3) == 300 && wifi_backoff_s(9) == 300);
+  is("Wi-Fi cycle allowed on first attempt and after backoff",
+     wifi_cycle_allowed(1000, 0, 0) && wifi_cycle_allowed(61000, 1000, 1) &&
+     !wifi_cycle_allowed(60999, 1000, 1) && !wifi_cycle_allowed(180999, 1000, 2) &&
+     wifi_cycle_allowed(181000, 1000, 2));
+  signal(SIGUSR1, request_recover);
+  atomic_store(&want_recover, 0);
+  raise(SIGUSR1);
+  is("SIGUSR1 requests immediate recovery atomically", atomic_exchange(&want_recover, 0) == 1 && atomic_load(&want_recover) == 0);
   is("hangs from 20 GB of swap", SWAPPED(20)); is("not below it", !SWAPPED(19)); is("not without swap", !SWAPPED(0)); is("99% busy, 42 quick starts and no swap is not hung", !hung((struct window){99, 42, 60, 0}));
   is("52 quick starts are not slow", !slow((struct window){61, 52, 60, 0})); is("40 are", slow((struct window){100, 40, 60, 0}));  is("both measured hangs are one", hung((struct window){100, 18, 60, 41}) && hung((struct window){97, 8, 60, 23}));
   is("full from 95% of the limit", full((struct crowd){95, 0, 0, "", ""})); is("not below it", !full((struct crowd){94, 0, 0, "", ""}));

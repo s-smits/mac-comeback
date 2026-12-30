@@ -9,15 +9,17 @@
 #include <dispatch/dispatch.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <net/route.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
 #define SERVICE "_mac-comeback._tcp"
-enum { OFFLINE_FIRST = 20, FIND_WITHIN = 25 };
+enum { OFFLINE_FIRST = 10, FIND_WITHIN = 15 };
 
 static void say(const char *what, const char *more) {
   char at[32];
@@ -32,6 +34,47 @@ static void failed(const char *what, nw_error_t error) {
   say(what, code);
 }
 
+static size_t sa_step(const struct sockaddr *sa) {
+  return sa->sa_len > 0 ? (1 + ((sa->sa_len - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t);
+}
+
+// Requires an IPv4 default gateway route (0.0.0.0/0) so point-to-point cables do not suppress radio recovery.
+static bool has_default_route(void) {
+  int mib[] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
+  size_t need = 0;
+  if (sysctl(mib, 6, NULL, &need, NULL, 0) != 0 || need == 0) return false;
+  char *buf = malloc(need);
+  if (buf == NULL) return false;
+  bool found = false;
+  if (sysctl(mib, 6, buf, &need, NULL, 0) == 0) {
+    for (char *p = buf; p + sizeof(struct rt_msghdr) <= buf + need;) {
+      struct rt_msghdr *rtm = (struct rt_msghdr *)(void *)p;
+      if (rtm->rtm_msglen == 0 || p + rtm->rtm_msglen > buf + need) break;
+      if ((rtm->rtm_flags & (RTF_UP | RTF_GATEWAY)) == (RTF_UP | RTF_GATEWAY) &&
+          (rtm->rtm_addrs & (RTA_DST | RTA_GATEWAY)) == (RTA_DST | RTA_GATEWAY)) {
+        char *ap = p + sizeof(struct rt_msghdr), *end = p + rtm->rtm_msglen;
+        const struct sockaddr_in *dst = NULL, *gate = NULL, *mask = NULL;
+        for (int bit = 1; bit <= RTA_NETMASK && ap + sizeof(struct sockaddr) <= end; bit <<= 1) {
+          if (!(rtm->rtm_addrs & bit)) continue;
+          const struct sockaddr *sa = (const struct sockaddr *)(void *)ap;
+          if (bit == RTA_DST && sa->sa_family == AF_INET) dst = (const struct sockaddr_in *)(void *)sa;
+          if (bit == RTA_GATEWAY && sa->sa_family == AF_INET) gate = (const struct sockaddr_in *)(void *)sa;
+          if (bit == RTA_NETMASK && sa->sa_family == AF_INET) mask = (const struct sockaddr_in *)(void *)sa;
+          ap += sa_step(sa);
+        }
+        if (dst != NULL && dst->sin_addr.s_addr == 0 && (mask == NULL || mask->sin_addr.s_addr == 0) &&
+            gate != NULL && gate->sin_addr.s_addr != 0) {
+          found = true;
+          break;
+        }
+      }
+      p += rtm->rtm_msglen;
+    }
+  }
+  free(buf);
+  return found;
+}
+
 static bool online(void) {
   struct ifaddrs *all, *one;
   bool found = false;
@@ -42,7 +85,7 @@ static bool online(void) {
     if ((address >> 16) != 0xA9FE) found = true;  // 169.254 is what a Mac gives itself without a network
   }
   freeifaddrs(all);
-  return found;
+  return found && has_default_route();
 }
 
 static nw_parameters_t radio(void) {

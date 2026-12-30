@@ -32,9 +32,9 @@ if [ -n "${COMEBACK_UNLOCK:-}" ]; then
   exit 1
 fi
 
-usual_ssh=(-o BatchMode=yes -o ConnectTimeout=6 -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
+usual_ssh=(-o BatchMode=yes -o ConnectTimeout=4 -o ServerAliveInterval=3 -o ServerAliveCountMax=2)
 near_ssh=(-o ConnectTimeout=4 -o StrictHostKeyChecking=yes -o ControlMaster=no -o ControlPath=none
-  -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
+  -o ServerAliveInterval=3 -o ServerAliveCountMax=2)
 user_of() { ssh -G "$1" | awk '/^user / { print $2; exit }'; }
 known_as() { ssh -G "$1" | awk '/^hostname / { name = $2 } /^hostkeyalias / { alias = $2 } END { print alias ? alias : name }'; }
 stored() { security find-generic-password -s $item -a "$1" >/dev/null 2>&1; }
@@ -93,34 +93,54 @@ unlock() { # mac, then the way in
   esac
 }
 
-# An absent Mac is asked again and again for COMEBACK_LOOK_SECONDS, by its address and over the radio at once.
+# Kill a background subshell and its direct ssh/near children cleanly by exact PID.
+stop_bg() {
+  local pid=$1 kids
+  kids=$(pgrep -P "$pid" 2>/dev/null || true)
+  [ -n "$kids" ] && kill $kids 2>/dev/null || true
+  kill "$pid" 2>/dev/null || true
+}
+
+# An absent Mac is asked over LAN/cable first so healthy Macs do not spin up AWDL on short blips
+# or FileVault unlocks. Radio fallback starts only when LAN/cable does not reach it.
 keep_looking() { # mac via
-  local until=$((SECONDS + ${COMEBACK_LOOK_SECONDS:-45})) way radio
+  local until=$((SECONDS + ${COMEBACK_LOOK_SECONDS:-20})) way radio=""
+  if way=$(way_in "$1" "$2"); then
+    enter "$1" $way && return
+    while :; do
+      sleep 1
+      way=$(way_in "$1" "$2") && enter "$1" $way && return
+      ((SECONDS < until)) || break
+    done
+  fi
   over_radio "$1" true >/dev/null 2>&1 </dev/null &
   radio=$!
   while :; do
-    way=$(way_in "$1" "$2") && enter "$1" $way && { kill $radio 2>/dev/null; return; }
+    if way=$(way_in "$1" "$2") && enter "$1" $way; then
+      stop_bg "$radio"
+      return
+    fi
     ((SECONDS < until)) || break
     sleep 1
   done
-  if wait $radio; then
+  if wait "$radio"; then
     tell "$1" "has no network, but answers over the radio link: comeback.sh in $1"
     return
   fi
   [ -f "$dir/$1.missed" ] || touch "$dir/$1.missed"
   # When no Mac answers at all, it is this one that is offline.
-  [ -z "$2" ] || [ -z "$(find "$dir/$1.missed" -mmin +15)" ] ||
+  [ -z "$2" ] || [ -z "$(find "$dir/$1.missed" -mmin +3)" ] ||
     tell "$1" "answers neither the usual way, nor on the local network, nor over the radio link"
 }
 
 # This way in needs no router: from radio to radio on 5 GHz (src/near.c), through the first Mac of the list that
-# is up and reaches it. A Mac offers it after 20 seconds without a network.
+# is up and reaches it. A Mac offers it after 10 seconds without a network.
 over_radio() { # mac command...: 255 when no other Mac reaches it
   local host=$1 jump code
   shift
   for jump in ${up[@]+"${up[@]}"}; do
     [ "$jump" != "$host" ] || continue
-    ssh -o ConnectTimeout=15 "${near_ssh[@]}" -o BatchMode=yes -o "HostKeyAlias=$(known_as "$host")" \
+    ssh -o ConnectTimeout=10 "${near_ssh[@]}" -o BatchMode=yes -o "HostKeyAlias=$(known_as "$host")" \
       -o "ProxyCommand=ssh -o BatchMode=yes -o ConnectTimeout=5 $jump $lib/near connect $host" "$host" "$@"
     code=$?
     [ $code = 255 ] || return $code
@@ -145,12 +165,20 @@ way_in() { # mac via: an address and the route to it, where port 22 opens now: f
 enter() { # mac address route: true once nothing is left to do there
   local host=$1 out
   out=$(ssh -o BatchMode=yes "${near_ssh[@]}" -o "HostKeyAlias=$(known_as "$host")" -o "$3" -o "HostName=$2" "$host" \
-    "echo mac-is-up; bash $lib/tailscale-up.sh" 2>&1 </dev/null)
+    "echo mac-is-up; sudo -n /bin/bash $lib/tailscale-up.sh --recover 2>/dev/null || bash $lib/tailscale-up.sh --recover" 2>&1 </dev/null)
   case "$out" in
     # A locked Mac does not always say so, but it takes no key and offers a password.
     *"system is locked"* | *"Permission denied ("*password*")"*) unlock "$host" -o "$3" -o "HostName=$2" ;;
+    *wifi-reset*) say "$host: outbound Wi-Fi wedged; reset requested"; return 0 ;;
     *tailscale-is-up*) say "$host: Tailscale was stopped and is started"; return 0 ;;
-    *mac-is-up*) tell "$host" "answers on the local network only"; return 0 ;;
+    *mac-is-up*)
+      # Recheck direct SSH once before alerting so short 4 s blips do not spam the log.
+      if ssh -o ConnectTimeout=3 "${usual_ssh[@]}" "$host" true >/dev/null 2>&1 </dev/null; then
+        return 0
+      fi
+      tell "$host" "answers on the local network only"
+      return 0
+      ;;
     *"request failed on channel"*)
       tell "$host" "lets SSH in but starts no program, so it is probably full: its guard restarts it, else hold its power button"
       return 0
